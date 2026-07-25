@@ -4,7 +4,11 @@
 
 ### Added
 
-- Added an opt-in fullscreen screen mode with alternate-screen lifecycle management, bounded transcript scrolling, a fixed bottom dock, SGR mouse support, and configurable scrollbars while preserving native scrollback as the default.
+- Added an opt-in fullscreen screen mode with alternate-screen lifecycle management, bounded transcript scrolling, a fixed bottom dock, SGR mouse support, clickable and draggable scrollbars, and a themeable jump-to-bottom button while preserving native scrollback as the default.
+
+### Fixed
+
+- Fixed fullscreen transcript styles bleeding into scrollbar cells and replaced the full-block thumb with a narrower bold, centered box-drawing thumb.
 
 ## [0.82.1] - 2026-07-25
 

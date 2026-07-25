@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import { FullscreenLayout } from "../src/components/fullscreen-layout.ts";
+import { FullscreenLayout, type FullscreenScrollbarPolicy } from "../src/components/fullscreen-layout.ts";
 import { type Component, Container, TUI } from "../src/tui.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -50,7 +50,10 @@ class FailingStartupTerminal extends VirtualTerminal {
 	}
 }
 
-function createLayout(): { layout: FullscreenLayout; transcript: Lines } {
+function createLayout(scrollbar: FullscreenScrollbarPolicy = "never"): {
+	layout: FullscreenLayout;
+	transcript: Lines;
+} {
 	const transcriptContainer = new Container();
 	const transcript = new Lines(["t0", "t1", "t2", "t3", "t4", "t5"]);
 	transcriptContainer.addChild(transcript);
@@ -64,7 +67,7 @@ function createLayout(): { layout: FullscreenLayout; transcript: Lines } {
 				belowEditor: new Lines([]),
 				footer: new Lines([]),
 			},
-			scrollbar: "never",
+			scrollbar,
 		}),
 	};
 }
@@ -139,6 +142,30 @@ describe("TUI fullscreen rendering", () => {
 		await terminal.waitForRender();
 		assert.deepEqual(terminal.getViewport(), ["t2", "t3", "t4", "t5", "editor"]);
 		assert.deepEqual(layout.getViewportState(), { mode: "follow-tail", offset: 2 });
+		tui.stop();
+	});
+
+	it("jumps on scrollbar track clicks and drags the thumb", async () => {
+		const terminal = new VirtualTerminal(12, 5);
+		const { layout } = createLayout("auto");
+		const tui = new TUI(terminal, undefined, undefined, {
+			screenMode: "fullscreen",
+			layout,
+			mouseTracking: true,
+		});
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<0;12;1M");
+		await terminal.waitForRender();
+		assert.deepEqual(layout.getViewportState(), { mode: "detached", offset: 0 });
+
+		terminal.sendInput("\x1b[<0;12;1m");
+		terminal.sendInput("\x1b[<0;12;1M");
+		terminal.sendInput("\x1b[<32;10;3M");
+		await terminal.waitForRender();
+		assert.deepEqual(layout.getViewportState(), { mode: "follow-tail", offset: 2 });
+		terminal.sendInput("\x1b[<0;10;3m");
 		tui.stop();
 	});
 

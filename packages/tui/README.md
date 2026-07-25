@@ -76,7 +76,7 @@ const tui = new TUI(new ProcessTerminal(), undefined, undefined, {
 });
 ```
 
-`FullscreenLayout.scroll()` controls line, page, top, and bottom navigation. `TUI.setFullscreenMouseTracking()` can release or reacquire mouse tracking during an active fullscreen session.
+`FullscreenLayout.scroll()` controls line, page, top, and bottom navigation. With mouse tracking enabled, users can click the scrollbar track or drag its thumb. Use `styleJumpToBottom` to theme the detached viewport's clickable jump button. `TUI.setFullscreenMouseTracking()` can release or reacquire mouse tracking during an active fullscreen session.
 
 ## Core API
 

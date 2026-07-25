@@ -22,6 +22,13 @@ export interface FullscreenGeometry {
 	readonly maxOffset: number;
 }
 
+export interface FullscreenScrollbarGeometry {
+	readonly column: number;
+	readonly trackHeight: number;
+	readonly thumbStart: number;
+	readonly thumbHeight: number;
+}
+
 export interface FullscreenDock {
 	readonly aboveEditor: Component;
 	readonly editor: Component;
@@ -33,6 +40,7 @@ export interface FullscreenLayoutOptions {
 	readonly transcript: Container;
 	readonly dock: FullscreenDock;
 	readonly scrollbar: FullscreenScrollbarPolicy;
+	readonly styleJumpToBottom?: (text: string) => string;
 }
 
 interface TranscriptChildRange {
@@ -53,10 +61,12 @@ interface TranscriptAnchor {
 export class FullscreenLayout {
 	private readonly transcript: Container;
 	private readonly dock: FullscreenDock;
+	private readonly styleJumpToBottom: (text: string) => string;
 	private scrollbar: FullscreenScrollbarPolicy;
 	private viewportState: FullscreenViewportState = { mode: "follow-tail", offset: 0 };
 	private childRanges: TranscriptChildRange[] = [];
 	private anchor: TranscriptAnchor | undefined;
+	private scrollbarGeometry: FullscreenScrollbarGeometry | undefined;
 	private geometry: FullscreenGeometry = {
 		width: 0,
 		height: 0,
@@ -70,10 +80,12 @@ export class FullscreenLayout {
 		this.transcript = options.transcript;
 		this.dock = options.dock;
 		this.scrollbar = options.scrollbar;
+		this.styleJumpToBottom = options.styleJumpToBottom ?? ((text) => text);
 	}
 
 	setScrollbar(policy: FullscreenScrollbarPolicy): void {
 		this.scrollbar = policy;
+		this.scrollbarGeometry = undefined;
 	}
 
 	invalidate(): void {
@@ -92,23 +104,48 @@ export class FullscreenLayout {
 		return { ...this.geometry };
 	}
 
+	getScrollbarGeometry(): FullscreenScrollbarGeometry | undefined {
+		return this.scrollbarGeometry ? { ...this.scrollbarGeometry } : undefined;
+	}
+
+	scrollToScrollbar(row: number, thumbOffset: number): boolean {
+		const scrollbar = this.scrollbarGeometry;
+		if (!scrollbar) return false;
+		const travel = scrollbar.trackHeight - scrollbar.thumbHeight;
+		const thumbStart = Math.max(0, Math.min(row - thumbOffset, travel));
+		const offset =
+			travel === 0 ? this.geometry.maxOffset : Math.round((thumbStart / travel) * this.geometry.maxOffset);
+		this.viewportState =
+			offset === this.geometry.maxOffset ? { mode: "follow-tail", offset } : { mode: "detached", offset };
+		if (this.viewportState.mode === "detached") this.captureAnchor(offset);
+		else this.anchor = undefined;
+		return true;
+	}
+
+	private getJumpToBottomButton(contentWidth: number): { text: string; width: number; start: number } {
+		const full = " Jump to bottom (click) ↓ ";
+		const medium = " Jump to bottom ↓ ";
+		const compact = "↓ bottom";
+		const text =
+			contentWidth >= visibleWidth(full)
+				? full
+				: contentWidth >= visibleWidth(medium)
+					? medium
+					: contentWidth >= visibleWidth(compact)
+						? compact
+						: "↓";
+		const width = visibleWidth(text);
+		return { text, width, start: Math.max(0, Math.floor((contentWidth - width) / 2)) };
+	}
+
 	isJumpToBottomHit(row: number, column: number): boolean {
 		if (this.viewportState.mode !== "detached" || row !== this.geometry.viewportHeight - 1) return false;
 		const contentWidth = Math.max(
 			0,
 			this.geometry.width - (this.scrollbar !== "never" && this.geometry.width > 0 ? 1 : 0),
 		);
-		const fullLabel = "Jump to bottom ↓";
-		const compactLabel = "↓ bottom";
-		const label =
-			contentWidth >= visibleWidth(fullLabel)
-				? fullLabel
-				: contentWidth >= visibleWidth(compactLabel)
-					? compactLabel
-					: "↓";
-		const labelWidth = visibleWidth(label);
-		const start = Math.max(0, Math.floor((contentWidth - labelWidth) / 2));
-		return column >= start && column < start + labelWidth;
+		const button = this.getJumpToBottomButton(contentWidth);
+		return column >= button.start && column < button.start + button.width;
 	}
 
 	private captureAnchor(offset: number): void {
@@ -254,28 +291,29 @@ export class FullscreenLayout {
 			drawsScrollbar && maxOffset > 0
 				? Math.round((resolvedOffset / maxOffset) * (viewportHeight - thumbHeight))
 				: 0;
+		this.scrollbarGeometry = drawsScrollbar
+			? {
+					column: frameWidth - 1,
+					trackHeight: viewportHeight,
+					thumbStart,
+					thumbHeight,
+				}
+			: undefined;
 		const viewportLines = visibleTranscript.map((line, index) => {
 			let clipped = sliceByColumn(line, 0, contentWidth, true);
 			if (this.viewportState.mode === "detached" && index === viewportHeight - 1 && contentWidth > 0) {
-				const fullLabel = "Jump to bottom ↓";
-				const compactLabel = "↓ bottom";
-				const label =
-					contentWidth >= visibleWidth(fullLabel)
-						? fullLabel
-						: contentWidth >= visibleWidth(compactLabel)
-							? compactLabel
-							: "↓";
-				const labelWidth = visibleWidth(label);
-				clipped = " ".repeat(Math.max(0, Math.floor((contentWidth - labelWidth) / 2))) + label;
+				const button = this.getJumpToBottomButton(contentWidth);
+				clipped = " ".repeat(button.start) + this.styleJumpToBottom(button.text);
 			}
 			if (!reservesScrollbar) return clipped;
 			const padding = " ".repeat(Math.max(0, contentWidth - visibleWidth(clipped)));
 			const scrollbarCell = drawsScrollbar
 				? index >= thumbStart && index < thumbStart + thumbHeight
-					? "█"
+					? "\x1b[1m┃\x1b[22m"
 					: "│"
 				: " ";
-			return clipped + padding + scrollbarCell;
+			const styleIsolation = drawsScrollbar ? "\x1b]8;;\x1b\\\x1b[0m" : "";
+			return `${clipped}${padding}${styleIsolation}${scrollbarCell}`;
 		});
 
 		if (frameHeight === 0) return [];
