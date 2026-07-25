@@ -223,6 +223,10 @@ function isUnknownModel(model: Model<any> | undefined): boolean {
 	return !!model && model.provider === "unknown" && model.id === "unknown" && model.api === "unknown";
 }
 
+export function getEffectiveShowImages(isFullscreen: boolean, configuredShowImages: boolean): boolean {
+	return isFullscreen ? false : configuredShowImages;
+}
+
 function quoteIfNeeded(value: string): string {
 	if (value.length > 0 && !/[^a-zA-Z0-9_\-./~:@]/.test(value)) {
 		return value;
@@ -1802,10 +1806,6 @@ export class InteractiveMode {
 		this.fullscreenLayout?.scroll({ type: "bottom" });
 	}
 
-	private getEffectiveShowImages(): boolean {
-		return this.fullscreenLayout ? false : this.settingsManager.getShowImages();
-	}
-
 	private scrollFullscreen(command: FullscreenScrollCommand): void {
 		if (!this.fullscreenLayout) return;
 		this.fullscreenLayout.scroll(command);
@@ -2991,7 +2991,10 @@ export class InteractiveMode {
 									content.id,
 									content.arguments,
 									{
-										showImages: this.getEffectiveShowImages(),
+										showImages: getEffectiveShowImages(
+											this.fullscreenLayout !== undefined,
+											this.settingsManager.getShowImages(),
+										),
 										imageWidthCells: this.settingsManager.getImageWidthCells(),
 									},
 									this.getRegisteredToolDefinition(content.name),
@@ -3065,7 +3068,10 @@ export class InteractiveMode {
 						event.toolCallId,
 						event.args,
 						{
-							showImages: this.getEffectiveShowImages(),
+							showImages: getEffectiveShowImages(
+								this.fullscreenLayout !== undefined,
+								this.settingsManager.getShowImages(),
+							),
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 						},
 						this.getRegisteredToolDefinition(event.toolName),
@@ -3425,7 +3431,10 @@ export class InteractiveMode {
 							content.id,
 							content.arguments,
 							{
-								showImages: this.getEffectiveShowImages(),
+								showImages: getEffectiveShowImages(
+									this.fullscreenLayout !== undefined,
+									this.settingsManager.getShowImages(),
+								),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
 							},
 							this.getRegisteredToolDefinition(content.name),
@@ -4234,7 +4243,12 @@ export class InteractiveMode {
 						this.settingsManager.setShowImages(enabled);
 						for (const child of this.chatContainer.children) {
 							if (child instanceof ToolExecutionComponent) {
-								child.setShowImages(this.getEffectiveShowImages());
+								child.setShowImages(
+									getEffectiveShowImages(
+										this.fullscreenLayout !== undefined,
+										this.settingsManager.getShowImages(),
+									),
+								);
 							}
 						}
 					},
