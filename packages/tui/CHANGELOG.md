@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in fullscreen screen mode with alternate-screen lifecycle management, bounded transcript scrolling, a fixed bottom dock, SGR mouse support, and configurable scrollbars while preserving native scrollback as the default.
+
 ## [0.82.0] - 2026-07-24
 
 ### Fixed

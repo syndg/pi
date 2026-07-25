@@ -6,7 +6,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
+import type { FullscreenLayout } from "./components/fullscreen-layout.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
+import { parseSgrMouse } from "./mouse.ts";
+import type { ScreenMode } from "./screen-mode.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
@@ -289,6 +292,14 @@ export class Container implements Component {
 	}
 }
 
+export type TUIOptions =
+	| { readonly screenMode?: "native-scrollback"; readonly layout?: never; readonly mouseTracking?: never }
+	| {
+			readonly screenMode: "fullscreen";
+			readonly layout: FullscreenLayout;
+			readonly mouseTracking?: boolean;
+	  };
+
 /**
  * TUI - Main class for managing terminal UI with differential rendering
  */
@@ -320,19 +331,31 @@ export class TUI extends Container {
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
 	private readonly logDirectory: string;
+	private readonly screenMode: ScreenMode;
+	private readonly fullscreenLayout: FullscreenLayout | undefined;
+	private fullscreenMouseTracking: boolean;
 
 	// Overlay stack for modal components rendered on top of base content
 	private focusOrderCounter = 0;
 	private overlayStack: OverlayStackEntry[] = [];
 	private overlayFocusRestore: OverlayFocusRestoreState = { status: "inactive" };
 
-	constructor(terminal: Terminal, showHardwareCursor?: boolean, logDirectory?: string) {
+	constructor(terminal: Terminal, showHardwareCursor?: boolean, logDirectory?: string, options: TUIOptions = {}) {
 		super();
 		this.terminal = terminal;
 		this.logDirectory = logDirectory ?? process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+		this.screenMode = options.screenMode ?? "native-scrollback";
+		this.fullscreenLayout = options.screenMode === "fullscreen" ? options.layout : undefined;
+		this.fullscreenMouseTracking = options.screenMode === "fullscreen" && (options.mouseTracking ?? true);
 		if (showHardwareCursor !== undefined) {
 			this.showHardwareCursor = showHardwareCursor;
 		}
+	}
+
+	setFullscreenMouseTracking(enabled: boolean): void {
+		if (this.screenMode !== "fullscreen" || this.fullscreenMouseTracking === enabled) return;
+		this.terminal.setMouseTracking?.(enabled);
+		this.fullscreenMouseTracking = enabled;
 	}
 
 	get fullRedraws(): number {
@@ -630,22 +653,42 @@ export class TUI extends Container {
 	}
 
 	override invalidate(): void {
-		super.invalidate();
+		if (this.fullscreenLayout) this.fullscreenLayout.invalidate();
+		else super.invalidate();
 		for (const overlay of this.overlayStack) overlay.component.invalidate?.();
 	}
 
 	start(): void {
 		this.stopped = false;
-		this.terminal.start(
-			(data) => this.handleInput(data),
-			() => this.requestRender(),
-		);
-		this.terminal.hideCursor();
-		if (this.terminalColorSchemeNotificationsEnabled) {
-			this.terminal.write("\x1b[?2031h");
+		try {
+			this.terminal.start(
+				(data) => this.handleInput(data),
+				() => this.requestRender(),
+				{ screenMode: this.screenMode, mouseTracking: this.fullscreenMouseTracking },
+			);
+			this.terminal.hideCursor();
+			if (this.terminalColorSchemeNotificationsEnabled) {
+				this.terminal.write("\x1b[?2031h");
+			}
+			this.queryCellSize();
+			this.requestRender(this.screenMode === "fullscreen");
+		} catch (error) {
+			this.stopped = true;
+			if (this.terminalColorSchemeNotificationsEnabled) {
+				try {
+					this.terminal.write("\x1b[?2031l");
+				} catch {}
+			}
+			try {
+				this.terminal.showCursor();
+			} catch {}
+			try {
+				this.terminal.stop();
+			} catch {
+				// Preserve the startup failure after best-effort terminal restoration.
+			}
+			throw error;
 		}
-		this.queryCellSize();
-		this.requestRender();
 	}
 
 	addInputListener(listener: InputListener): () => void {
@@ -692,25 +735,30 @@ export class TUI extends Container {
 			clearTimeout(this.renderTimer);
 			this.renderTimer = undefined;
 		}
-		if (this.terminalColorSchemeNotificationsEnabled) {
-			this.terminal.write("\x1b[?2031l");
-		}
-		// Move cursor to the end of the content to prevent overwriting/artifacts on exit
-		if (this.previousLines.length > 0) {
-			// Overwrite the inverted cursor with a normal space to clear the artifact
-			this.terminal.write(" ");
-			const targetRow = this.previousLines.length; // Line after the last content
-			const lineDiff = targetRow - this.hardwareCursorRow;
-			if (lineDiff > 0) {
-				this.terminal.write(`\x1b[${lineDiff}B`);
-			} else if (lineDiff < 0) {
-				this.terminal.write(`\x1b[${-lineDiff}A`);
+		let firstError: unknown;
+		const attempt = (cleanup: () => void): void => {
+			try {
+				cleanup();
+			} catch (error) {
+				firstError ??= error;
 			}
+		};
+		attempt(() => {
+			if (this.terminalColorSchemeNotificationsEnabled) this.terminal.write("\x1b[?2031l");
+		});
+		attempt(() => {
+			if (this.screenMode !== "native-scrollback" || this.previousLines.length === 0) return;
+			// Move cursor to the end of the content to prevent overwriting/artifacts on exit.
+			this.terminal.write(" ");
+			const targetRow = this.previousLines.length;
+			const lineDiff = targetRow - this.hardwareCursorRow;
+			if (lineDiff > 0) this.terminal.write(`\x1b[${lineDiff}B`);
+			else if (lineDiff < 0) this.terminal.write(`\x1b[${-lineDiff}A`);
 			this.terminal.write("\r\n");
-		}
-
-		this.terminal.showCursor();
-		this.terminal.stop();
+		});
+		attempt(() => this.terminal.showCursor());
+		attempt(() => this.terminal.stop());
+		if (firstError !== undefined) throw firstError;
 	}
 
 	requestRender(force = false): void {
@@ -790,6 +838,29 @@ export class TUI extends Container {
 		// Consume terminal cell size responses without blocking unrelated input.
 		if (this.consumeCellSizeResponse(data)) {
 			return;
+		}
+
+		if (this.screenMode === "fullscreen" && this.fullscreenMouseTracking && this.fullscreenLayout) {
+			const mouse = parseSgrMouse(data);
+			if (mouse) {
+				const { viewportHeight } = this.fullscreenLayout.getGeometry();
+				if (mouse.type === "wheel" && mouse.row < viewportHeight) {
+					const direction = mouse.button === "wheel-up" ? "up" : "down";
+					for (let lines = 0; lines < 3; lines++) {
+						this.fullscreenLayout.scroll({ type: "line", direction });
+					}
+					this.requestRender();
+				} else if (
+					mouse.type === "press" &&
+					mouse.button === "left" &&
+					!this.hasOverlay() &&
+					this.fullscreenLayout.isJumpToBottomHit(mouse.row, mouse.column)
+				) {
+					this.fullscreenLayout.scroll({ type: "bottom" });
+					this.requestRender();
+				}
+				return;
+			}
 		}
 
 		// Global debug key handler (Shift+Ctrl+D)
@@ -1255,8 +1326,71 @@ export class TUI extends Container {
 		return null;
 	}
 
+	private doFullscreenRender(): void {
+		const layout = this.fullscreenLayout;
+		if (!layout) return;
+		const width = Math.max(0, this.terminal.columns);
+		const height = Math.max(0, this.terminal.rows);
+		let newLines = layout.renderFrame(width, height);
+
+		if (this.overlayStack.length > 0) {
+			newLines = this.compositeOverlays(newLines, width, height);
+		}
+		newLines = newLines.map((line) => (isImageLine(line) ? "[Image hidden in fullscreen]" : line));
+		const cursorPos = this.extractCursorPosition(newLines, height);
+		newLines = this.applyLineResets(newLines);
+
+		const dimensionsChanged = this.previousWidth !== width || this.previousHeight !== height;
+		const fullRender = this.previousLines.length === 0 || dimensionsChanged;
+		let buffer = "";
+		if (fullRender) {
+			this.fullRedrawCount += 1;
+			buffer = `\x1b[?2026h${this.deleteKittyImages(this.previousKittyImageIds)}\x1b[H`;
+			for (let row = 0; row < newLines.length; row++) {
+				if (row > 0) buffer += "\r\n";
+				buffer += `\x1b[2K${newLines[row]}`;
+			}
+			buffer += "\x1b[?2026l";
+		} else {
+			for (let row = 0; row < newLines.length; row++) {
+				if (newLines[row] === this.previousLines[row]) continue;
+				if (!buffer) buffer = "\x1b[?2026h";
+				buffer += `\x1b[${row + 1};1H\x1b[2K${newLines[row]}`;
+			}
+			if (buffer) buffer += "\x1b[?2026l";
+		}
+
+		if (buffer) this.terminal.write(buffer);
+		this.previousLines = newLines;
+		this.previousKittyImageIds = this.collectKittyImageIds(newLines);
+		this.previousWidth = width;
+		this.previousHeight = height;
+		this.cursorRow = Math.max(0, height - 1);
+		this.hardwareCursorRow = this.cursorRow;
+		this.maxLinesRendered = height;
+		this.previousViewportTop = 0;
+		this.positionFullscreenCursor(cursorPos);
+	}
+
+	private positionFullscreenCursor(cursorPos: { row: number; col: number } | null): void {
+		if (!cursorPos) {
+			this.terminal.hideCursor();
+			return;
+		}
+		const row = Math.max(0, Math.min(cursorPos.row, Math.max(0, this.terminal.rows - 1)));
+		const col = Math.max(0, Math.min(cursorPos.col, Math.max(0, this.terminal.columns - 1)));
+		this.terminal.write(`\x1b[${row + 1};${col + 1}H`);
+		this.hardwareCursorRow = row;
+		if (this.showHardwareCursor) this.terminal.showCursor();
+		else this.terminal.hideCursor();
+	}
+
 	private doRender(): void {
 		if (this.stopped) return;
+		if (this.screenMode === "fullscreen") {
+			this.doFullscreenRender();
+			return;
+		}
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;

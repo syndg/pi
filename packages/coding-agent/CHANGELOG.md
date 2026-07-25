@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in fullscreen terminal settings and configurable transcript navigation while retaining native terminal scrollback by default.
+
 ### Changed
 
 - Changed pi.dev model catalog refreshes to revalidate with `If-None-Match`, so unchanged provider catalogs answer with an empty `304` instead of a full download.

@@ -1,5 +1,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Transport } from "@earendil-works/pi-ai";
+import type { FullscreenScrollbarPolicy, ScreenMode } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
@@ -37,6 +38,9 @@ export interface TerminalSettings {
 	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
 	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
 	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
+	screenMode?: ScreenMode; // default: "native-scrollback"
+	fullscreenMouse?: boolean; // default: true
+	fullscreenScrollbar?: FullscreenScrollbarPolicy; // default: "auto"
 }
 
 export interface ImageSettings {
@@ -1117,6 +1121,53 @@ export class SettingsManager {
 		}
 		this.globalSettings.terminal.showTerminalProgress = enabled;
 		this.markModified("terminal", "showTerminalProgress");
+		this.save();
+	}
+
+	getScreenMode(): ScreenMode {
+		return this.settings.terminal?.screenMode === "fullscreen" ? "fullscreen" : "native-scrollback";
+	}
+
+	getScreenModeWarning(): string | undefined {
+		const value: unknown = this.settings.terminal?.screenMode;
+		if (value === undefined || value === "native-scrollback" || value === "fullscreen") return undefined;
+		return `Invalid terminal.screenMode ${JSON.stringify(value)}; using native-scrollback.`;
+	}
+
+	setScreenMode(screenMode: ScreenMode): void {
+		if (!this.globalSettings.terminal) {
+			this.globalSettings.terminal = {};
+		}
+		this.globalSettings.terminal.screenMode = screenMode;
+		this.markModified("terminal", "screenMode");
+		this.save();
+	}
+
+	getFullscreenMouse(): boolean {
+		const value = this.settings.terminal?.fullscreenMouse;
+		return typeof value === "boolean" ? value : true;
+	}
+
+	setFullscreenMouse(enabled: boolean): void {
+		if (!this.globalSettings.terminal) {
+			this.globalSettings.terminal = {};
+		}
+		this.globalSettings.terminal.fullscreenMouse = enabled;
+		this.markModified("terminal", "fullscreenMouse");
+		this.save();
+	}
+
+	getFullscreenScrollbar(): FullscreenScrollbarPolicy {
+		const value = this.settings.terminal?.fullscreenScrollbar;
+		return value === "always" || value === "never" ? value : "auto";
+	}
+
+	setFullscreenScrollbar(policy: FullscreenScrollbarPolicy): void {
+		if (!this.globalSettings.terminal) {
+			this.globalSettings.terminal = {};
+		}
+		this.globalSettings.terminal.fullscreenScrollbar = policy;
+		this.markModified("terminal", "fullscreenScrollbar");
 		this.save();
 	}
 

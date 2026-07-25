@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { setKittyProtocolActive } from "./keys.ts";
 import { isNativeModifierPressed } from "./native-modifiers.ts";
+import type { TerminalSessionOptions } from "./screen-mode.ts";
 import { StdinBuffer } from "./stdin-buffer.ts";
 
 const cjsRequire = createRequire(import.meta.url);
@@ -51,10 +52,13 @@ export function normalizeAppleTerminalInput(data: string, isAppleTerminal: boole
  */
 export interface Terminal {
 	// Start the terminal with input and resize handlers
-	start(onInput: (data: string) => void, onResize: () => void): void;
+	start(onInput: (data: string) => void, onResize: () => void, options?: TerminalSessionOptions): void;
 
 	// Stop the terminal and restore state
 	stop(): void;
+
+	// Toggle SGR mouse tracking for an active fullscreen session.
+	setMouseTracking?(enabled: boolean): void;
 
 	/**
 	 * Drain stdin before exiting to prevent Kitty key release events from
@@ -107,6 +111,13 @@ export class ProcessTerminal implements Terminal {
 	private keyboardProtocolBufferFlushTimer?: ReturnType<typeof setTimeout>;
 	private stdinBuffer?: StdinBuffer;
 	private stdinDataHandler?: (data: string) => void;
+	private rawModeConfigured = false;
+	private stdinResumed = false;
+	private bracketedPasteActive = false;
+	private resizeHandlerRegistered = false;
+	private sessionActive = false;
+	private alternateScreenActive = false;
+	private mouseTrackingActive = false;
 	private progressInterval?: ReturnType<typeof setInterval>;
 	private writeLogPath = (() => {
 		const env = process.env.PI_TUI_WRITE_LOG || "";
@@ -131,39 +142,72 @@ export class ProcessTerminal implements Terminal {
 		return this._modifyOtherKeysActive;
 	}
 
-	start(onInput: (data: string) => void, onResize: () => void): void {
+	start(onInput: (data: string) => void, onResize: () => void, options: TerminalSessionOptions = {}): void {
+		if (this.sessionActive) return;
+		this.sessionActive = true;
 		this.inputHandler = onInput;
 		this.resizeHandler = onResize;
+		try {
+			// Save previous state and enable raw mode
+			this.wasRaw = process.stdin.isRaw || false;
+			if (process.stdin.setRawMode) {
+				process.stdin.setRawMode(true);
+				this.rawModeConfigured = true;
+			}
+			process.stdin.setEncoding("utf8");
+			process.stdin.resume();
+			this.stdinResumed = true;
 
-		// Save previous state and enable raw mode
-		this.wasRaw = process.stdin.isRaw || false;
-		if (process.stdin.setRawMode) {
-			process.stdin.setRawMode(true);
+			// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
+			process.stdout.write("\x1b[?2004h");
+			this.bracketedPasteActive = true;
+			if (options.screenMode === "fullscreen") {
+				process.stdout.write("\x1b[?1049h");
+				this.alternateScreenActive = true;
+			}
+
+			// Set up resize handler immediately
+			process.stdout.on("resize", this.resizeHandler);
+			this.resizeHandlerRegistered = true;
+
+			// Refresh terminal dimensions - they may be stale after suspend/resume
+			// (SIGWINCH is lost while process is stopped). Unix only.
+			if (process.platform !== "win32") {
+				process.kill(process.pid, "SIGWINCH");
+			}
+
+			// On Windows, enable ENABLE_VIRTUAL_TERMINAL_INPUT so the console sends
+			// VT escape sequences (e.g. \x1b[Z for Shift+Tab) instead of raw console
+			// events that lose modifier information. Must run AFTER setRawMode(true)
+			// since that resets console mode flags.
+			this.enableWindowsVTInput();
+
+			// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
+			// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
+			this.queryAndEnableKittyProtocol();
+			if (options.screenMode === "fullscreen" && options.mouseTracking) {
+				this.setMouseTracking(true);
+			}
+		} catch (error) {
+			try {
+				this.stop();
+			} catch {
+				// Preserve the startup failure after best-effort terminal restoration.
+			}
+			throw error;
 		}
-		process.stdin.setEncoding("utf8");
-		process.stdin.resume();
+	}
 
-		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
-		process.stdout.write("\x1b[?2004h");
-
-		// Set up resize handler immediately
-		process.stdout.on("resize", this.resizeHandler);
-
-		// Refresh terminal dimensions - they may be stale after suspend/resume
-		// (SIGWINCH is lost while process is stopped). Unix only.
-		if (process.platform !== "win32") {
-			process.kill(process.pid, "SIGWINCH");
+	setMouseTracking(enabled: boolean): void {
+		if (enabled === this.mouseTrackingActive) return;
+		if (enabled) {
+			if (!this.alternateScreenActive) return;
+			process.stdout.write("\x1b[?1000h\x1b[?1006h");
+			this.mouseTrackingActive = true;
+			return;
 		}
-
-		// On Windows, enable ENABLE_VIRTUAL_TERMINAL_INPUT so the console sends
-		// VT escape sequences (e.g. \x1b[Z for Shift+Tab) instead of raw console
-		// events that lose modifier information. Must run AFTER setRawMode(true)
-		// since that resets console mode flags.
-		this.enableWindowsVTInput();
-
-		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
-		// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
-		this.queryAndEnableKittyProtocol();
+		process.stdout.write("\x1b[?1006l\x1b[?1000l");
+		this.mouseTrackingActive = false;
 	}
 
 	/**
@@ -404,51 +448,74 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	stop(): void {
-		if (this.clearProgressInterval()) {
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-		}
+		this.sessionActive = false;
+		let firstError: unknown;
+		const attempt = (cleanup: () => void): void => {
+			try {
+				cleanup();
+			} catch (error) {
+				firstError ??= error;
+			}
+		};
 
-		// Disable bracketed paste mode
-		process.stdout.write("\x1b[?2004l");
+		attempt(() => {
+			if (this.clearProgressInterval()) process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+		});
+		attempt(() => {
+			if (!this.mouseTrackingActive) return;
+			process.stdout.write("\x1b[?1006l\x1b[?1000l");
+			this.mouseTrackingActive = false;
+		});
+		attempt(() => {
+			if (!this.alternateScreenActive) return;
+			process.stdout.write("\x1b[?1049l");
+			this.alternateScreenActive = false;
+		});
+		attempt(() => {
+			if (!this.bracketedPasteActive) return;
+			process.stdout.write("\x1b[?2004l");
+			this.bracketedPasteActive = false;
+		});
 
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();
-
-		// Disable Kitty keyboard protocol if not already done by drainInput()
-		if (shouldDisableKittyProtocol) {
+		attempt(() => {
+			if (!shouldDisableKittyProtocol) return;
 			process.stdout.write("\x1b[<u");
 			this.keyboardProtocolPushed = false;
 			this._kittyProtocolActive = false;
 			setKittyProtocolActive(false);
-		}
-		this.disableModifyOtherKeys();
+		});
+		attempt(() => this.disableModifyOtherKeys());
 
-		// Clean up StdinBuffer
-		if (this.stdinBuffer) {
-			this.stdinBuffer.destroy();
+		attempt(() => {
+			this.stdinBuffer?.destroy();
 			this.stdinBuffer = undefined;
-		}
-
-		// Remove event handlers
-		if (this.stdinDataHandler) {
+		});
+		attempt(() => {
+			if (!this.stdinDataHandler) return;
 			process.stdin.removeListener("data", this.stdinDataHandler);
 			this.stdinDataHandler = undefined;
-		}
+		});
 		this.inputHandler = undefined;
-		if (this.resizeHandler) {
+		attempt(() => {
+			if (!this.resizeHandlerRegistered || !this.resizeHandler) return;
 			process.stdout.removeListener("resize", this.resizeHandler);
-			this.resizeHandler = undefined;
-		}
-
-		// Pause stdin to prevent any buffered input (e.g., Ctrl+D) from being
-		// re-interpreted after raw mode is disabled. This fixes a race condition
-		// where Ctrl+D could close the parent shell over SSH.
-		process.stdin.pause();
-
-		// Restore raw mode state
-		if (process.stdin.setRawMode) {
+			this.resizeHandlerRegistered = false;
+		});
+		this.resizeHandler = undefined;
+		attempt(() => {
+			if (!this.stdinResumed) return;
+			process.stdin.pause();
+			this.stdinResumed = false;
+		});
+		attempt(() => {
+			if (!this.rawModeConfigured || !process.stdin.setRawMode) return;
 			process.stdin.setRawMode(this.wasRaw);
-		}
+			this.rawModeConfigured = false;
+		});
+
+		if (firstError !== undefined) throw firstError;
 	}
 
 	write(data: string): void {
