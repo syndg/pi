@@ -3,7 +3,9 @@ import type { Transport } from "@earendil-works/pi-ai";
 import {
 	type Component,
 	Container,
+	type FullscreenScrollbarPolicy,
 	getCapabilities,
+	type ScreenMode,
 	type SelectItem,
 	SelectList,
 	type SelectListLayoutOptions,
@@ -78,6 +80,9 @@ export interface SettingsConfig {
 	quietStartup: boolean;
 	defaultProjectTrust: DefaultProjectTrust;
 	clearOnShrink: boolean;
+	screenMode: ScreenMode;
+	fullscreenMouse: boolean;
+	fullscreenScrollbar: FullscreenScrollbarPolicy;
 	showTerminalProgress: boolean;
 	warnings: WarningSettings;
 }
@@ -109,6 +114,9 @@ export interface SettingsCallbacks {
 	onQuietStartupChange: (enabled: boolean) => void;
 	onDefaultProjectTrustChange: (defaultProjectTrust: DefaultProjectTrust) => void;
 	onClearOnShrinkChange: (enabled: boolean) => void;
+	onScreenModeChange: (screenMode: ScreenMode) => void;
+	onFullscreenMouseChange: (enabled: boolean) => void;
+	onFullscreenScrollbarChange: (policy: FullscreenScrollbarPolicy) => void;
 	onShowTerminalProgressChange: (enabled: boolean) => void;
 	onWarningsChange: (warnings: WarningSettings) => void;
 	onCancel: () => void;
@@ -668,9 +676,35 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
-		// Hardware cursor toggle (insert after skill-commands)
+		// Fullscreen terminal settings (insert after skill-commands)
 		const skillCommandsIndex = items.findIndex((item) => item.id === "skill-commands");
 		items.splice(skillCommandsIndex + 1, 0, {
+			id: "screen-mode",
+			label: "Screen mode",
+			description: "Screen mode for the next launch (restart required; current session is unchanged)",
+			currentValue: config.screenMode,
+			values: ["native-scrollback", "fullscreen"],
+		});
+		const screenModeIndex = items.findIndex((item) => item.id === "screen-mode");
+		items.splice(screenModeIndex + 1, 0, {
+			id: "fullscreen-mouse",
+			label: "Fullscreen mouse",
+			description: "Capture wheel and click input in fullscreen; disable to preserve terminal selection",
+			currentValue: config.fullscreenMouse ? "true" : "false",
+			values: ["true", "false"],
+		});
+		const fullscreenMouseIndex = items.findIndex((item) => item.id === "fullscreen-mouse");
+		items.splice(fullscreenMouseIndex + 1, 0, {
+			id: "fullscreen-scrollbar",
+			label: "Fullscreen scrollbar",
+			description: "Show the fullscreen transcript scrollbar automatically, always, or never",
+			currentValue: config.fullscreenScrollbar,
+			values: ["auto", "always", "never"],
+		});
+
+		// Hardware cursor toggle (insert after fullscreen terminal settings)
+		const fullscreenScrollbarIndex = items.findIndex((item) => item.id === "fullscreen-scrollbar");
+		items.splice(fullscreenScrollbarIndex + 1, 0, {
 			id: "show-hardware-cursor",
 			label: "Show hardware cursor",
 			description: "Show the terminal cursor while still positioning it for IME support",
@@ -713,7 +747,8 @@ export class SettingsSelectorComponent extends Container {
 		items.splice(autocompleteIndex + 1, 0, {
 			id: "clear-on-shrink",
 			label: "Clear on shrink",
-			description: "Clear empty rows when content shrinks (may cause flicker)",
+			description:
+				"Clear empty rows when native-scrollback content shrinks; ignored in fullscreen (may cause flicker)",
 			currentValue: config.clearOnShrink ? "true" : "false",
 			values: ["true", "false"],
 		});
@@ -812,6 +847,15 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "autocomplete-max-visible":
 						callbacks.onAutocompleteMaxVisibleChange(parseInt(newValue, 10));
+						break;
+					case "screen-mode":
+						callbacks.onScreenModeChange(newValue as ScreenMode);
+						break;
+					case "fullscreen-mouse":
+						callbacks.onFullscreenMouseChange(newValue === "true");
+						break;
+					case "fullscreen-scrollbar":
+						callbacks.onFullscreenScrollbarChange(newValue as FullscreenScrollbarPolicy);
 						break;
 					case "clear-on-shrink":
 						callbacks.onClearOnShrinkChange(newValue === "true");

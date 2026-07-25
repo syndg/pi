@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in fullscreen terminal settings and configurable transcript navigation while retaining native terminal scrollback by default.
+
 ## [0.82.1] - 2026-07-25
 
 ### New Features
