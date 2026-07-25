@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added opt-in fullscreen terminal settings and configurable transcript navigation while retaining native terminal scrollback by default.
+- Added opt-in fullscreen terminal settings, configurable transcript navigation, and a themed clickable jump-to-bottom button while retaining native terminal scrollback by default.
 
 ### Fixed
 

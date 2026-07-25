@@ -23,6 +23,10 @@ class Lines implements Component {
 	}
 }
 
+function scrollbarGlyph(line: string): string | undefined {
+	return line.includes("\x1b[1m┃") ? "┃" : line.at(-1);
+}
+
 function createLayout({
 	transcriptChildren,
 	above = [],
@@ -30,6 +34,7 @@ function createLayout({
 	below = [],
 	footer = [],
 	scrollbar = "never",
+	styleJumpToBottom,
 }: {
 	transcriptChildren: Lines[];
 	above?: string[];
@@ -37,6 +42,7 @@ function createLayout({
 	below?: string[];
 	footer?: string[];
 	scrollbar?: FullscreenScrollbarPolicy;
+	styleJumpToBottom?: (text: string) => string;
 }): FullscreenLayout {
 	const transcript = new Container();
 	for (const child of transcriptChildren) transcript.addChild(child);
@@ -49,6 +55,7 @@ function createLayout({
 			footer: new Lines(footer),
 		},
 		scrollbar,
+		styleJumpToBottom,
 	});
 }
 
@@ -187,31 +194,34 @@ describe("FullscreenLayout", () => {
 			transcriptChildren: [new Lines(Array.from({ length: 10 }, (_, index) => `t${index}`))],
 			scrollbar: "auto",
 		});
-		assert.deepStrictEqual(
-			overflow
-				.renderFrame(6, 6)
-				.slice(0, 5)
-				.map((line) => line.at(-1)),
-			["│", "│", "│", "█", "█"],
-		);
+		assert.deepStrictEqual(overflow.renderFrame(6, 6).slice(0, 5).map(scrollbarGlyph), ["│", "│", "│", "┃", "┃"]);
 
 		overflow.scroll({ type: "top" });
-		assert.deepStrictEqual(
-			overflow
-				.renderFrame(6, 6)
-				.slice(0, 5)
-				.map((line) => line.at(-1)),
-			["█", "█", "│", "│", "│"],
-		);
+		assert.deepStrictEqual(overflow.renderFrame(6, 6).slice(0, 5).map(scrollbarGlyph), ["┃", "┃", "│", "│", "│"]);
 
 		const always = createLayout({ transcriptChildren: [new Lines(["short"])], scrollbar: "always" });
-		assert.deepStrictEqual(
-			always
-				.renderFrame(6, 4)
-				.slice(0, 3)
-				.map((line) => line.at(-1)),
-			["█", "█", "█"],
-		);
+		assert.deepStrictEqual(always.renderFrame(6, 4).slice(0, 3).map(scrollbarGlyph), ["┃", "┃", "┃"]);
+	});
+
+	it("isolates scrollbar glyphs from transcript styles and maps track positions to offsets", () => {
+		const layout = createLayout({
+			transcriptChildren: [new Lines(Array.from({ length: 10 }, (_, index) => `\x1b[47mstyled-${index}`))],
+			scrollbar: "auto",
+		});
+
+		const frame = layout.renderFrame(12, 6);
+		assert.match(frame[3]!, /\x1b\[0m\x1b\[1m┃$/);
+		assert.deepStrictEqual(layout.getScrollbarGeometry(), {
+			column: 11,
+			trackHeight: 5,
+			thumbStart: 3,
+			thumbHeight: 2,
+		});
+
+		assert.equal(layout.scrollToScrollbar(0, 0), true);
+		assert.deepStrictEqual(layout.getViewportState(), { mode: "detached", offset: 0 });
+		assert.equal(layout.scrollToScrollbar(4, 1), true);
+		assert.deepStrictEqual(layout.getViewportState(), { mode: "follow-tail", offset: 5 });
 	});
 
 	it("keeps a detached anchor across a zero-height resize", () => {
@@ -264,15 +274,18 @@ describe("FullscreenLayout", () => {
 		);
 	});
 
-	it("shows a compact jump-to-bottom affordance on the last detached viewport row", () => {
+	it("styles a compact clickable jump-to-bottom button on the last detached viewport row", () => {
 		const layout = createLayout({
 			transcriptChildren: [new Lines(Array.from({ length: 10 }, (_, index) => `t${index}`))],
+			styleJumpToBottom: (text) => `\x1b[7m${text}\x1b[27m`,
 		});
-		layout.renderFrame(20, 5);
+		layout.renderFrame(40, 5);
 		layout.scroll({ type: "top" });
 
-		const frame = layout.renderFrame(20, 5);
-		assert.match(frame[3]!, /Jump to bottom ↓/);
+		const frame = layout.renderFrame(40, 5);
+		assert.match(frame[3]!, /^ {7}\x1b\[7m Jump to bottom \(click\) ↓ \x1b\[27m/);
+		assert.equal(layout.isJumpToBottomHit(3, 6), false);
+		assert.equal(layout.isJumpToBottomHit(3, 7), true);
 		assert.equal(frame[4], "editor");
 	});
 

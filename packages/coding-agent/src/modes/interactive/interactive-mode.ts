@@ -484,6 +484,7 @@ export class InteractiveMode {
 					footer: this.footerContainer,
 				},
 				scrollbar: this.settingsManager.getFullscreenScrollbar(),
+				styleJumpToBottom: (text) => theme.bg("selectedBg", theme.fg("text", text)),
 			});
 			this.ui = new TUI(new ProcessTerminal(), this.settingsManager.getShowHardwareCursor(), getAgentDir(), {
 				screenMode: "fullscreen",
