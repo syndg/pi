@@ -17,6 +17,7 @@ export {
 	type FullscreenGeometry,
 	FullscreenLayout,
 	type FullscreenLayoutOptions,
+	type FullscreenScrollbarGeometry,
 	type FullscreenScrollbarPolicy,
 	type FullscreenScrollCommand,
 	type FullscreenViewportState,

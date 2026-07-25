@@ -16,6 +16,8 @@ const APPLE_TERMINAL_SHIFT_ENTER_SEQUENCE = "\x1b[13;2u";
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS = 7;
 const KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS = 150;
 const KITTY_KEYBOARD_PROTOCOL_QUERY = `\x1b[>${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u\x1b[?u\x1b[c`;
+const FULLSCREEN_MOUSE_ENABLE_SEQUENCE = "\x1b[?1002h\x1b[?1006h";
+const FULLSCREEN_MOUSE_DISABLE_SEQUENCE = "\x1b[?1006l\x1b[?1002l";
 
 export type KeyboardProtocolNegotiationSequence =
 	| { type: "kitty-flags"; flags: number }
@@ -202,11 +204,11 @@ export class ProcessTerminal implements Terminal {
 		if (enabled === this.mouseTrackingActive) return;
 		if (enabled) {
 			if (!this.alternateScreenActive) return;
-			process.stdout.write("\x1b[?1000h\x1b[?1006h");
+			process.stdout.write(FULLSCREEN_MOUSE_ENABLE_SEQUENCE);
 			this.mouseTrackingActive = true;
 			return;
 		}
-		process.stdout.write("\x1b[?1006l\x1b[?1000l");
+		process.stdout.write(FULLSCREEN_MOUSE_DISABLE_SEQUENCE);
 		this.mouseTrackingActive = false;
 	}
 
@@ -463,7 +465,7 @@ export class ProcessTerminal implements Terminal {
 		});
 		attempt(() => {
 			if (!this.mouseTrackingActive) return;
-			process.stdout.write("\x1b[?1006l\x1b[?1000l");
+			process.stdout.write(FULLSCREEN_MOUSE_DISABLE_SEQUENCE);
 			this.mouseTrackingActive = false;
 		});
 		attempt(() => {

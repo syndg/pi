@@ -131,8 +131,8 @@ describe("ProcessTerminal session lifecycle", () => {
 			"\x1b[?2004h",
 			"\x1b[?1049h",
 			"\x1b[>7u\x1b[?u\x1b[c",
-			"\x1b[?1000h\x1b[?1006h",
-			"\x1b[?1006l\x1b[?1000l",
+			"\x1b[?1002h\x1b[?1006h",
+			"\x1b[?1006l\x1b[?1002l",
 			"\x1b[?1049l",
 			"\x1b[?2004l",
 			"\x1b[<u",
@@ -196,7 +196,7 @@ describe("ProcessTerminal session lifecycle", () => {
 			/write failed/,
 		);
 
-		assert.equal(harness.writes.includes("\x1b[?1000h\x1b[?1006h"), false);
+		assert.equal(harness.writes.includes("\x1b[?1002h\x1b[?1006h"), false);
 		assert.equal(harness.writes.filter((write) => write === "\x1b[?1049l").length, 1);
 		assert.ok(harness.writes.indexOf("\x1b[?1049h") < harness.writes.indexOf("\x1b[?1049l"));
 	});
@@ -211,7 +211,7 @@ describe("ProcessTerminal session lifecycle", () => {
 		harness.terminal.stop();
 
 		assert.equal(
-			harness.writes.some((write) => write.includes("?1000") || write.includes("?1006")),
+			harness.writes.some((write) => write.includes("?1002") || write.includes("?1006")),
 			false,
 		);
 		assert.ok(harness.writes.indexOf("\x1b[?1049h") < harness.writes.indexOf("\x1b[>7u\x1b[?u\x1b[c"));
@@ -231,8 +231,8 @@ describe("ProcessTerminal session lifecycle", () => {
 		harness.terminal.setMouseTracking(true);
 		harness.terminal.stop();
 
-		assert.equal(harness.writes.filter((write) => write === "\x1b[?1000h\x1b[?1006h").length, 2);
-		assert.equal(harness.writes.filter((write) => write === "\x1b[?1006l\x1b[?1000l").length, 2);
+		assert.equal(harness.writes.filter((write) => write === "\x1b[?1002h\x1b[?1006h").length, 2);
+		assert.equal(harness.writes.filter((write) => write === "\x1b[?1006l\x1b[?1002l").length, 2);
 	});
 
 	it("leaves keyboard draining to drainInput and cleans up fullscreen modes once", async () => {
@@ -248,8 +248,8 @@ describe("ProcessTerminal session lifecycle", () => {
 		harness.terminal.stop();
 
 		assert.equal(harness.writes.filter((write) => write === "\x1b[<u").length, 1);
-		assert.equal(harness.writes.filter((write) => write === "\x1b[?1006l\x1b[?1000l").length, 1);
+		assert.equal(harness.writes.filter((write) => write === "\x1b[?1006l\x1b[?1002l").length, 1);
 		assert.equal(harness.writes.filter((write) => write === "\x1b[?1049l").length, 1);
-		assert.ok(harness.writes.indexOf("\x1b[?1006l\x1b[?1000l") < harness.writes.indexOf("\x1b[?1049l"));
+		assert.ok(harness.writes.indexOf("\x1b[?1006l\x1b[?1002l") < harness.writes.indexOf("\x1b[?1049l"));
 	});
 });

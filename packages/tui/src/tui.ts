@@ -334,6 +334,7 @@ export class TUI extends Container {
 	private readonly screenMode: ScreenMode;
 	private readonly fullscreenLayout: FullscreenLayout | undefined;
 	private fullscreenMouseTracking: boolean;
+	private fullscreenScrollbarDragOffset: number | undefined;
 
 	// Overlay stack for modal components rendered on top of base content
 	private focusOrderCounter = 0;
@@ -355,6 +356,7 @@ export class TUI extends Container {
 	setFullscreenMouseTracking(enabled: boolean): void {
 		if (this.screenMode !== "fullscreen" || this.fullscreenMouseTracking === enabled) return;
 		this.terminal.setMouseTracking?.(enabled);
+		if (!enabled) this.fullscreenScrollbarDragOffset = undefined;
 		this.fullscreenMouseTracking = enabled;
 	}
 
@@ -844,6 +846,33 @@ export class TUI extends Container {
 			const mouse = parseSgrMouse(data);
 			if (mouse) {
 				const { viewportHeight } = this.fullscreenLayout.getGeometry();
+				const scrollbar = this.fullscreenLayout.getScrollbarGeometry();
+				if (mouse.type === "release" && this.fullscreenScrollbarDragOffset !== undefined) {
+					this.fullscreenScrollbarDragOffset = undefined;
+					return;
+				}
+				if (mouse.type === "move" && this.fullscreenScrollbarDragOffset !== undefined) {
+					this.fullscreenLayout.scrollToScrollbar(mouse.row, this.fullscreenScrollbarDragOffset);
+					this.requestRender();
+					return;
+				}
+				if (
+					mouse.type === "press" &&
+					mouse.button === "left" &&
+					!this.hasOverlay() &&
+					scrollbar &&
+					mouse.column === scrollbar.column &&
+					mouse.row < scrollbar.trackHeight
+				) {
+					const hitsThumb =
+						mouse.row >= scrollbar.thumbStart && mouse.row < scrollbar.thumbStart + scrollbar.thumbHeight;
+					this.fullscreenScrollbarDragOffset = hitsThumb
+						? mouse.row - scrollbar.thumbStart
+						: Math.floor(scrollbar.thumbHeight / 2);
+					this.fullscreenLayout.scrollToScrollbar(mouse.row, this.fullscreenScrollbarDragOffset);
+					this.requestRender();
+					return;
+				}
 				if (mouse.type === "wheel" && mouse.row < viewportHeight) {
 					const direction = mouse.button === "wheel-up" ? "up" : "down";
 					for (let lines = 0; lines < 3; lines++) {
