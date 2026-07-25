@@ -1,7 +1,7 @@
 import { type Component, Container, FullscreenLayout, type ScreenMode, Text, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { getEffectiveShowImages, InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.ts";
 
 function createRuntime(screenMode: ScreenMode): AgentSessionRuntime {
@@ -85,10 +85,6 @@ type FooterContext = {
 type InteractiveModeLayoutPrototype = {
 	attachLayout(this: AttachLayoutContext): void;
 	followFullscreenTail(this: { fullscreenLayout?: FullscreenLayout }): void;
-	getEffectiveShowImages(this: {
-		fullscreenLayout?: FullscreenLayout;
-		settingsManager: { getShowImages(): boolean };
-	}): boolean;
 	handleEvent(this: object, event: object): Promise<void>;
 	handleHotkeysCommand(this: object): void;
 	renderCurrentSessionState(this: object): void;
@@ -308,14 +304,8 @@ describe("InteractiveMode fullscreen layout", () => {
 	});
 
 	it("forces tool-result image fallback only in fullscreen mode", () => {
-		const settingsManager = { getShowImages: () => true };
-		expect(layoutPrototype.getEffectiveShowImages.call({ settingsManager })).toBe(true);
-		expect(
-			layoutPrototype.getEffectiveShowImages.call({
-				fullscreenLayout: {} as FullscreenLayout,
-				settingsManager,
-			}),
-		).toBe(false);
+		expect(getEffectiveShowImages(false, true)).toBe(true);
+		expect(getEffectiveShowImages(true, true)).toBe(false);
 	});
 
 	it("lists configurable fullscreen actions in /hotkeys", () => {
