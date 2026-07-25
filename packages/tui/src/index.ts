@@ -12,6 +12,15 @@ export {
 export { Box } from "./components/box.ts";
 export { CancellableLoader } from "./components/cancellable-loader.ts";
 export { Editor, type EditorOptions, type EditorTheme } from "./components/editor.ts";
+export {
+	type FullscreenDock,
+	type FullscreenGeometry,
+	FullscreenLayout,
+	type FullscreenLayoutOptions,
+	type FullscreenScrollbarPolicy,
+	type FullscreenScrollCommand,
+	type FullscreenViewportState,
+} from "./components/fullscreen-layout.ts";
 export { Image, type ImageOptions, type ImageTheme } from "./components/image.ts";
 export { Input } from "./components/input.ts";
 export { Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
@@ -57,6 +66,14 @@ export {
 	parseKey,
 	setKittyProtocolActive,
 } from "./keys.ts";
+// Mouse input parsing
+export {
+	type MouseButton,
+	parseSgrMouse,
+	type SgrMouseEvent,
+} from "./mouse.ts";
+// Screen mode
+export type { ScreenMode, TerminalSessionOptions } from "./screen-mode.ts";
 // Input buffering for batch splitting
 export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./stdin-buffer.ts";
 // Terminal interface and implementations
@@ -109,6 +126,7 @@ export {
 	type OverlayUnfocusOptions,
 	type SizeValue,
 	TUI,
+	type TUIOptions,
 } from "./tui.ts";
 // Utilities
 export { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./utils.ts";

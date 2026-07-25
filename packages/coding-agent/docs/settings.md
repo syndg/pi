@@ -177,9 +177,14 @@ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explic
 |---------|------|---------|-------------|
 | `terminal.showImages` | boolean | `true` | Show images in terminal (if supported) |
 | `terminal.imageWidthCells` | number | `60` | Preferred inline image width in terminal cells |
-| `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when content shrinks (can cause flicker) |
+| `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when native-scrollback content shrinks (can cause flicker); ignored in fullscreen |
+| `terminal.screenMode` | string | `"native-scrollback"` | Terminal screen mode: `"native-scrollback"` or `"fullscreen"`. Startup-only; changing it requires a restart |
+| `terminal.fullscreenMouse` | boolean | `true` | Capture wheel and click input in fullscreen mode. Disable to preserve normal terminal selection behavior |
+| `terminal.fullscreenScrollbar` | string | `"auto"` | Fullscreen transcript scrollbar policy: `"auto"`, `"always"`, or `"never"` |
 | `images.autoResize` | boolean | `true` | Resize images to 2000x2000 max |
 | `images.blockImages` | boolean | `false` | Block all images from being sent to LLM |
+
+`terminal.screenMode` changes are saved for the next launch; Pi does not switch terminal buffers while running. Unknown values visibly warn and safely fall back to `"native-scrollback"`. Fullscreen mouse capture and scrollbar policy update immediately. Mouse capture can interfere with terminal-native text selection, so disable `terminal.fullscreenMouse` when selection is more important than wheel and click handling.
 
 ### Shell
 

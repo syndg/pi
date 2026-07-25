@@ -14,6 +14,7 @@ import type {
 	AutocompleteItem,
 	AutocompleteProvider,
 	EditorComponent,
+	FullscreenScrollCommand,
 	Keybinding,
 	KeyId,
 	MarkdownTheme,
@@ -25,6 +26,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	FullscreenLayout,
 	fuzzyFilter,
 	getCapabilities,
 	hyperlink,
@@ -322,6 +324,8 @@ export class InteractiveMode {
 	private chatContainer: Container;
 	private pendingMessagesContainer: Container;
 	private statusContainer: Container;
+	private transcriptContainer: Container;
+	private fullscreenLayout: FullscreenLayout | undefined;
 	private defaultEditor: CustomEditor;
 	private editor: EditorComponent;
 	private editorComponentFactory: EditorFactory | undefined;
@@ -330,6 +334,7 @@ export class InteractiveMode {
 	private fdPath: string | undefined;
 	private editorContainer: Container;
 	private footer: FooterComponent;
+	private footerContainer: Container;
 	private footerDataProvider: FooterDataProvider;
 	// Stored so the same manager can be injected into custom editors, selectors, and extension UI.
 	private keybindings: KeybindingsManager;
@@ -451,8 +456,6 @@ export class InteractiveMode {
 			await this.rebindCurrentSession({ renderBeforeBind: true });
 		});
 		this.version = VERSION;
-		this.ui = new TUI(new ProcessTerminal(), this.settingsManager.getShowHardwareCursor(), getAgentDir());
-		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
 		this.loadedResourcesContainer = new Container();
 		this.chatContainer = new Container();
@@ -460,6 +463,38 @@ export class InteractiveMode {
 		this.statusContainer = new Container();
 		this.widgetContainerAbove = new Container();
 		this.widgetContainerBelow = new Container();
+		this.editorContainer = new Container();
+		this.footerContainer = new Container();
+
+		this.transcriptContainer = new Container();
+		this.transcriptContainer.addChild(this.headerContainer);
+		this.transcriptContainer.addChild(this.loadedResourcesContainer);
+		this.transcriptContainer.addChild(this.chatContainer);
+		this.transcriptContainer.addChild(this.pendingMessagesContainer);
+		this.transcriptContainer.addChild(this.statusContainer);
+
+		const screenMode = this.settingsManager.getScreenMode();
+		if (screenMode === "fullscreen") {
+			this.fullscreenLayout = new FullscreenLayout({
+				transcript: this.transcriptContainer,
+				dock: {
+					aboveEditor: this.widgetContainerAbove,
+					editor: this.editorContainer,
+					belowEditor: this.widgetContainerBelow,
+					footer: this.footerContainer,
+				},
+				scrollbar: this.settingsManager.getFullscreenScrollbar(),
+			});
+			this.ui = new TUI(new ProcessTerminal(), this.settingsManager.getShowHardwareCursor(), getAgentDir(), {
+				screenMode: "fullscreen",
+				layout: this.fullscreenLayout,
+				mouseTracking: this.settingsManager.getFullscreenMouse(),
+			});
+		} else {
+			this.fullscreenLayout = undefined;
+			this.ui = new TUI(new ProcessTerminal(), this.settingsManager.getShowHardwareCursor(), getAgentDir());
+		}
+		this.ui.setClearOnShrink(screenMode === "native-scrollback" && this.settingsManager.getClearOnShrink());
 		this.keybindings = KeybindingsManager.create();
 		setKeybindings(this.keybindings);
 		const editorPaddingX = this.settingsManager.getEditorPaddingX();
@@ -469,11 +504,11 @@ export class InteractiveMode {
 			autocompleteMaxVisible,
 		});
 		this.editor = this.defaultEditor;
-		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
 		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
 		this.footer = new FooterComponent(this.session, this.footerDataProvider);
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
+		this.footerContainer.addChild(this.footer);
 
 		// Load hide thinking block setting
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
@@ -671,6 +706,22 @@ export class InteractiveMode {
 		this.chatContainer.addChild(new DynamicBorder());
 	}
 
+	private attachLayout(): void {
+		// Keep this order stable for native scrollback rendering. Fullscreen rendering
+		// reads the same slots through FullscreenLayout instead of transcriptContainer
+		// being attached directly to the TUI.
+		this.ui.addChild(this.headerContainer);
+		this.ui.addChild(this.loadedResourcesContainer);
+		this.ui.addChild(this.chatContainer);
+		this.ui.addChild(this.pendingMessagesContainer);
+		this.ui.addChild(this.statusContainer);
+		this.renderWidgets();
+		this.ui.addChild(this.widgetContainerAbove);
+		this.ui.addChild(this.editorContainer);
+		this.ui.addChild(this.widgetContainerBelow);
+		this.ui.addChild(this.footerContainer);
+	}
+
 	async init(): Promise<void> {
 		if (this.isInitialized) return;
 
@@ -699,19 +750,7 @@ export class InteractiveMode {
 			console.log(theme.fg("dim", `Model scope: ${modelList}${cycleHint}`));
 		}
 
-		// Add header container as first child. Populate it after applying theme settings.
-		// Keep loaded resources before chat so restored session messages never precede them.
-		this.ui.addChild(this.headerContainer);
-		this.ui.addChild(this.loadedResourcesContainer);
-
-		this.ui.addChild(this.chatContainer);
-		this.ui.addChild(this.pendingMessagesContainer);
-		this.ui.addChild(this.statusContainer);
-		this.renderWidgets(); // Initialize with default spacer
-		this.ui.addChild(this.widgetContainerAbove);
-		this.ui.addChild(this.editorContainer);
-		this.ui.addChild(this.widgetContainerBelow);
-		this.ui.addChild(this.footer);
+		this.attachLayout();
 		this.ui.setFocus(this.editor);
 
 		this.setupKeyHandlers();
@@ -864,6 +903,8 @@ export class InteractiveMode {
 		});
 
 		// Show startup warnings
+		const screenModeWarning = this.settingsManager.getScreenModeWarning();
+		if (screenModeWarning) this.showWarning(screenModeWarning);
 		const { migratedProviders, modelFallbackMessage, initialMessage, initialImages, initialMessages } = this.options;
 
 		if (migratedProviders && migratedProviders.length > 0) {
@@ -1709,8 +1750,10 @@ export class InteractiveMode {
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 		this.outputPad = this.settingsManager.getOutputPad();
 		this.ui.setShowHardwareCursor(this.settingsManager.getShowHardwareCursor());
-		const clearOnShrink = this.settingsManager.getClearOnShrink();
+		const clearOnShrink = !this.fullscreenLayout && this.settingsManager.getClearOnShrink();
 		this.ui.setClearOnShrink(clearOnShrink);
+		this.ui.setFullscreenMouseTracking(this.settingsManager.getFullscreenMouse());
+		this.fullscreenLayout?.setScrollbar(this.settingsManager.getFullscreenScrollbar());
 		if (!clearOnShrink && !this.activeStatusIndicator) {
 			this.statusContainer.clear();
 		}
@@ -1749,6 +1792,20 @@ export class InteractiveMode {
 		process.exit(1);
 	}
 
+	private followFullscreenTail(): void {
+		this.fullscreenLayout?.scroll({ type: "bottom" });
+	}
+
+	private getEffectiveShowImages(): boolean {
+		return this.fullscreenLayout ? false : this.settingsManager.getShowImages();
+	}
+
+	private scrollFullscreen(command: FullscreenScrollCommand): void {
+		if (!this.fullscreenLayout) return;
+		this.fullscreenLayout.scroll(command);
+		this.ui.requestRender();
+	}
+
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
 		this.chatContainer.clear();
@@ -1758,6 +1815,7 @@ export class InteractiveMode {
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
 		this.renderInitialMessages();
+		this.followFullscreenTail();
 	}
 
 	/**
@@ -2027,27 +2085,14 @@ export class InteractiveMode {
 			| ((tui: TUI, thm: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose?(): void })
 			| undefined,
 	): void {
-		// Dispose existing custom footer
-		if (this.customFooter?.dispose) {
-			this.customFooter.dispose();
-		}
-
-		// Remove current footer from UI
-		if (this.customFooter) {
-			this.ui.removeChild(this.customFooter);
-		} else {
-			this.ui.removeChild(this.footer);
-		}
+		this.customFooter?.dispose?.();
+		this.customFooter = undefined;
 
 		if (factory) {
-			// Create and add custom footer, passing the data provider
 			this.customFooter = factory(this.ui, theme, this.footerDataProvider);
-			this.ui.addChild(this.customFooter);
-		} else {
-			// Restore built-in footer
-			this.customFooter = undefined;
-			this.ui.addChild(this.footer);
 		}
+		this.footerContainer.clear();
+		this.footerContainer.addChild(this.customFooter ?? this.footer);
 
 		this.ui.requestRender();
 	}
@@ -2578,6 +2623,22 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
 		this.defaultEditor.onCtrlD = () => this.handleCtrlD();
 		this.defaultEditor.onAction("app.suspend", () => this.handleCtrlZ());
+		if (this.fullscreenLayout) {
+			this.defaultEditor.onAction("app.fullscreen.scrollLineUp", () =>
+				this.scrollFullscreen({ type: "line", direction: "up" }),
+			);
+			this.defaultEditor.onAction("app.fullscreen.scrollLineDown", () =>
+				this.scrollFullscreen({ type: "line", direction: "down" }),
+			);
+			this.defaultEditor.onAction("app.fullscreen.scrollPageUp", () =>
+				this.scrollFullscreen({ type: "page", direction: "up" }),
+			);
+			this.defaultEditor.onAction("app.fullscreen.scrollPageDown", () =>
+				this.scrollFullscreen({ type: "page", direction: "down" }),
+			);
+			this.defaultEditor.onAction("app.fullscreen.scrollTop", () => this.scrollFullscreen({ type: "top" }));
+			this.defaultEditor.onAction("app.fullscreen.scrollBottom", () => this.scrollFullscreen({ type: "bottom" }));
+		}
 		this.defaultEditor.onAction("app.thinking.cycle", () => this.cycleThinkingLevel());
 		this.defaultEditor.onAction("app.model.cycleForward", () => this.cycleModel("forward"));
 		this.defaultEditor.onAction("app.model.cycleBackward", () => this.cycleModel("backward"));
@@ -2640,6 +2701,7 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			this.followFullscreenTail();
 
 			// Handle commands
 			if (text === "/settings") {
@@ -2923,7 +2985,7 @@ export class InteractiveMode {
 									content.id,
 									content.arguments,
 									{
-										showImages: this.settingsManager.getShowImages(),
+										showImages: this.getEffectiveShowImages(),
 										imageWidthCells: this.settingsManager.getImageWidthCells(),
 									},
 									this.getRegisteredToolDefinition(content.name),
@@ -2997,7 +3059,7 @@ export class InteractiveMode {
 						event.toolCallId,
 						event.args,
 						{
-							showImages: this.settingsManager.getShowImages(),
+							showImages: this.getEffectiveShowImages(),
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 						},
 						this.getRegisteredToolDefinition(event.toolName),
@@ -3352,7 +3414,7 @@ export class InteractiveMode {
 							content.id,
 							content.arguments,
 							{
-								showImages: this.settingsManager.getShowImages(),
+								showImages: this.getEffectiveShowImages(),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
 							},
 							this.getRegisteredToolDefinition(content.name),
@@ -3707,6 +3769,8 @@ export class InteractiveMode {
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
+
+		this.followFullscreenTail();
 
 		// Queue input during compaction (extension commands execute immediately)
 		if (this.session.isCompacting) {
@@ -4144,6 +4208,9 @@ export class InteractiveMode {
 					autocompleteMaxVisible: this.settingsManager.getAutocompleteMaxVisible(),
 					quietStartup: this.settingsManager.getQuietStartup(),
 					clearOnShrink: this.settingsManager.getClearOnShrink(),
+					screenMode: this.settingsManager.getScreenMode(),
+					fullscreenMouse: this.settingsManager.getFullscreenMouse(),
+					fullscreenScrollbar: this.settingsManager.getFullscreenScrollbar(),
 					showTerminalProgress: this.settingsManager.getShowTerminalProgress(),
 					warnings: this.settingsManager.getWarnings(),
 				},
@@ -4156,7 +4223,7 @@ export class InteractiveMode {
 						this.settingsManager.setShowImages(enabled);
 						for (const child of this.chatContainer.children) {
 							if (child instanceof ToolExecutionComponent) {
-								child.setShowImages(enabled);
+								child.setShowImages(this.getEffectiveShowImages());
 							}
 						}
 					},
@@ -4271,9 +4338,24 @@ export class InteractiveMode {
 							this.editor.setAutocompleteMaxVisible(maxVisible);
 						}
 					},
+					onScreenModeChange: (screenMode) => {
+						this.settingsManager.setScreenMode(screenMode);
+						this.showStatus(`Screen mode saved: ${screenMode}. Restart pi to apply.`);
+					},
+					onFullscreenMouseChange: (enabled) => {
+						this.settingsManager.setFullscreenMouse(enabled);
+						this.ui.setFullscreenMouseTracking(enabled);
+					},
+					onFullscreenScrollbarChange: (policy) => {
+						this.settingsManager.setFullscreenScrollbar(policy);
+						if (this.fullscreenLayout) {
+							this.fullscreenLayout.setScrollbar(policy);
+							this.ui.requestRender(true);
+						}
+					},
 					onClearOnShrinkChange: (enabled) => {
 						this.settingsManager.setClearOnShrink(enabled);
-						this.ui.setClearOnShrink(enabled);
+						this.ui.setClearOnShrink(!this.fullscreenLayout && enabled);
 						if (!enabled && !this.activeStatusIndicator) {
 							this.statusContainer.clear();
 						}
@@ -5350,8 +5432,10 @@ export class InteractiveMode {
 				this.editor.setAutocompleteMaxVisible?.(autocompleteMaxVisible);
 			}
 			this.ui.setShowHardwareCursor(this.settingsManager.getShowHardwareCursor());
-			const clearOnShrink = this.settingsManager.getClearOnShrink();
+			const clearOnShrink = !this.fullscreenLayout && this.settingsManager.getClearOnShrink();
 			this.ui.setClearOnShrink(clearOnShrink);
+			this.ui.setFullscreenMouseTracking(this.settingsManager.getFullscreenMouse());
+			this.fullscreenLayout?.setScrollbar(this.settingsManager.getFullscreenScrollbar());
 			if (!clearOnShrink && !this.activeStatusIndicator) {
 				this.statusContainer.clear();
 			}
@@ -5793,6 +5877,23 @@ export class InteractiveMode {
 | \`!\` | Run bash command |
 | \`!!\` | Run bash command (excluded from context) |
 `;
+
+		if (this.fullscreenLayout) {
+			const lineUp = this.getAppKeyDisplay("app.fullscreen.scrollLineUp");
+			const lineDown = this.getAppKeyDisplay("app.fullscreen.scrollLineDown");
+			const pageUp = this.getAppKeyDisplay("app.fullscreen.scrollPageUp");
+			const pageDown = this.getAppKeyDisplay("app.fullscreen.scrollPageDown");
+			const top = this.getAppKeyDisplay("app.fullscreen.scrollTop");
+			const bottom = this.getAppKeyDisplay("app.fullscreen.scrollBottom");
+			hotkeys += `
+**Fullscreen transcript**
+| Key | Action |
+|-----|--------|
+| \`${lineUp}\` / \`${lineDown}\` | Scroll transcript by line |
+| \`${pageUp}\` / \`${pageDown}\` | Scroll transcript by page |
+| \`${top}\` / \`${bottom}\` | Jump to transcript top / bottom |
+`;
+		}
 
 		// Add extension-registered shortcuts
 		const extensionRunner = this.session.extensionRunner;

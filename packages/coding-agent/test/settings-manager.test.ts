@@ -508,4 +508,65 @@ describe("SettingsManager", () => {
 			expect(manager.getShellPath()).toBe(homedir());
 		});
 	});
+
+	describe("fullscreen terminal settings", () => {
+		it("uses backward-compatible defaults", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			expect(manager.getScreenMode()).toBe("native-scrollback");
+			expect(manager.getFullscreenMouse()).toBe(true);
+			expect(manager.getFullscreenScrollbar()).toBe("auto");
+		});
+
+		it("merges global and project terminal settings", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					terminal: { screenMode: "fullscreen", fullscreenMouse: false, fullscreenScrollbar: "always" },
+				}),
+			);
+			writeFileSync(
+				join(projectDir, ".pi", "settings.json"),
+				JSON.stringify({ terminal: { fullscreenScrollbar: "never" } }),
+			);
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			expect(manager.getScreenMode()).toBe("fullscreen");
+			expect(manager.getFullscreenMouse()).toBe(false);
+			expect(manager.getFullscreenScrollbar()).toBe("never");
+		});
+
+		it("falls back safely for invalid values", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					terminal: { screenMode: "invalid", fullscreenMouse: "yes", fullscreenScrollbar: "sometimes" },
+				}),
+			);
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			expect(manager.getScreenMode()).toBe("native-scrollback");
+			expect(manager.getScreenModeWarning()).toBe('Invalid terminal.screenMode "invalid"; using native-scrollback.');
+			expect(manager.getFullscreenMouse()).toBe(true);
+			expect(manager.getFullscreenScrollbar()).toBe("auto");
+		});
+
+		it("persists fullscreen terminal settings", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			manager.setScreenMode("fullscreen");
+			manager.setFullscreenMouse(false);
+			manager.setFullscreenScrollbar("always");
+			await manager.flush();
+
+			const savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(savedSettings.terminal).toEqual({
+				screenMode: "fullscreen",
+				fullscreenMouse: false,
+				fullscreenScrollbar: "always",
+			});
+		});
+	});
 });

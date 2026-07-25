@@ -15,6 +15,12 @@ export interface AppKeybindings {
 	"app.clear": true;
 	"app.exit": true;
 	"app.suspend": true;
+	"app.fullscreen.scrollLineUp": true;
+	"app.fullscreen.scrollLineDown": true;
+	"app.fullscreen.scrollPageUp": true;
+	"app.fullscreen.scrollPageDown": true;
+	"app.fullscreen.scrollTop": true;
+	"app.fullscreen.scrollBottom": true;
 	"app.thinking.cycle": true;
 	"app.model.cycleForward": true;
 	"app.model.cycleBackward": true;
@@ -69,6 +75,30 @@ export const KEYBINDINGS = {
 	"app.suspend": {
 		defaultKeys: process.platform === "win32" ? [] : "ctrl+z",
 		description: "Suspend to background",
+	},
+	"app.fullscreen.scrollLineUp": {
+		defaultKeys: "shift+up",
+		description: "Scroll fullscreen transcript up one line",
+	},
+	"app.fullscreen.scrollLineDown": {
+		defaultKeys: "shift+down",
+		description: "Scroll fullscreen transcript down one line",
+	},
+	"app.fullscreen.scrollPageUp": {
+		defaultKeys: "ctrl+alt+b",
+		description: "Scroll fullscreen transcript up one page",
+	},
+	"app.fullscreen.scrollPageDown": {
+		defaultKeys: "ctrl+alt+f",
+		description: "Scroll fullscreen transcript down one page",
+	},
+	"app.fullscreen.scrollTop": {
+		defaultKeys: "ctrl+alt+home",
+		description: "Scroll fullscreen transcript to top",
+	},
+	"app.fullscreen.scrollBottom": {
+		defaultKeys: "ctrl+alt+end",
+		description: "Scroll fullscreen transcript to bottom",
 	},
 	"app.thinking.cycle": {
 		defaultKeys: "shift+tab",

@@ -12,6 +12,7 @@ Minimal terminal UI framework with differential rendering and synchronized outpu
 - **Built-in Components**: Text, TruncatedText, Input, Editor, Markdown, Loader, SelectList, SettingsList, Spacer, Image, Box, Container
 - **Inline Images**: Renders images in terminals that support Kitty or iTerm2 graphics protocols
 - **Autocomplete Support**: File paths and slash commands
+- **Optional Fullscreen Mode**: Alternate-screen viewport with a scrollable transcript and fixed bottom dock
 
 ## Quick Start
 
@@ -49,6 +50,33 @@ tui.addInputListener((data) => {
 // Start
 tui.start();
 ```
+
+## Fullscreen Mode
+
+Fullscreen mode is opt-in; the default remains native terminal scrollback. Choose the mode before calling `start()` and keep it fixed for the terminal session.
+
+```typescript
+import { Container, FullscreenLayout, ProcessTerminal, TUI } from "@earendil-works/pi-tui";
+
+const transcript = new Container();
+const layout = new FullscreenLayout({
+  transcript,
+  dock: {
+    aboveEditor: new Container(),
+    editor,
+    belowEditor: new Container(),
+    footer: new Container(),
+  },
+  scrollbar: "auto",
+});
+const tui = new TUI(new ProcessTerminal(), undefined, undefined, {
+  screenMode: "fullscreen",
+  layout,
+  mouseTracking: true,
+});
+```
+
+`FullscreenLayout.scroll()` controls line, page, top, and bottom navigation. `TUI.setFullscreenMouseTracking()` can release or reacquire mouse tracking during an active fullscreen session.
 
 ## Core API
 
