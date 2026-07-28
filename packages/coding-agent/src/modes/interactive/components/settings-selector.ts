@@ -30,6 +30,22 @@ const SETTINGS_SUBMENU_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 
+const COMPACTION_THRESHOLD_PERCENT_VALUES = [
+	"Default",
+	"10%",
+	"20%",
+	"30%",
+	"40%",
+	"50%",
+	"60%",
+	"70%",
+	"75%",
+	"80%",
+	"85%",
+	"90%",
+	"95%",
+];
+
 const THINKING_DESCRIPTIONS: Record<ThinkingLevel, string> = {
 	off: "No reasoning",
 	minimal: "Very brief reasoning (~1k tokens)",
@@ -52,6 +68,8 @@ const DEFAULT_PROJECT_TRUST_BY_LABEL = new Map(
 
 export interface SettingsConfig {
 	autoCompact: boolean;
+	overflowRecovery: boolean;
+	compactionThresholdPercent?: number;
 	showImages: boolean;
 	imageWidthCells: number;
 	autoResizeImages: boolean;
@@ -87,6 +105,8 @@ export interface SettingsConfig {
 
 export interface SettingsCallbacks {
 	onAutoCompactChange: (enabled: boolean) => void;
+	onOverflowRecoveryChange?: (enabled: boolean) => void;
+	onCompactionThresholdPercentChange?: (thresholdPercent: number | undefined) => void;
 	onShowImagesChange: (enabled: boolean) => void;
 	onImageWidthCellsChange: (width: number) => void;
 	onAutoResizeImagesChange: (enabled: boolean) => void;
@@ -493,6 +513,21 @@ export class SettingsSelectorComponent extends Container {
 				values: ["true", "false"],
 			},
 			{
+				id: "overflow-recovery",
+				label: "Overflow recovery",
+				description: "Compact once and retry explicit provider context overflows",
+				currentValue: config.overflowRecovery ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
+				id: "compaction-threshold",
+				label: "Compaction threshold",
+				description: "Percent threshold for auto-compaction; Default uses reserve tokens",
+				currentValue:
+					config.compactionThresholdPercent === undefined ? "Default" : `${config.compactionThresholdPercent}%`,
+				values: COMPACTION_THRESHOLD_PERCENT_VALUES,
+			},
+			{
 				id: "steering-mode",
 				label: "Steering mode",
 				description:
@@ -758,6 +793,14 @@ export class SettingsSelectorComponent extends Container {
 				switch (id) {
 					case "autocompact":
 						callbacks.onAutoCompactChange(newValue === "true");
+						break;
+					case "overflow-recovery":
+						callbacks.onOverflowRecoveryChange?.(newValue === "true");
+						break;
+					case "compaction-threshold":
+						callbacks.onCompactionThresholdPercentChange?.(
+							newValue === "Default" ? undefined : Number.parseInt(newValue, 10),
+						);
 						break;
 					case "show-images":
 						callbacks.onShowImagesChange(newValue === "true");

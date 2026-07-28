@@ -26,13 +26,13 @@ Both use the same structured summary format and track file operations cumulative
 
 ### When It Triggers
 
-Auto-compaction triggers when:
+Auto-compaction normally triggers when:
 
 ```
 contextTokens > contextWindow - reserveTokens
 ```
 
-By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response.
+By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response. Set `compaction.thresholdPercent` to trigger instead at a percentage of the model context window; a finite positive value takes precedence over `reserveTokens` for threshold checks and is clamped to 1-99. Unset or invalid values retain the legacy reserve-based behavior. This setting does not change overflow recovery: explicit provider overflow still attempts compaction independently of the proactive threshold.
 
 You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
 
@@ -290,7 +290,7 @@ pi.on("session_before_compact", async (event, ctx) => {
 
   // branchEntries - all entries on current branch (for custom state)
   // reason - "manual" (/compact), "threshold", or "overflow"
-  // willRetry - whether the aborted turn is retried after compaction (overflow recovery)
+  // willRetry - retry intent; post-compaction size may still veto the retry
   // signal - AbortSignal (pass to LLM calls)
 
   // Cancel:
@@ -308,6 +308,8 @@ pi.on("session_before_compact", async (event, ctx) => {
   };
 });
 ```
+
+Pi validates extension-provided compaction results before saving them: the summary and retained boundary must be valid, numeric fields and optional usage must be finite and non-negative, and `details` must be JSON-compatible. Invalid custom results are reported as extension errors and fall back to native compaction.
 
 #### Converting Messages to Text
 
@@ -386,6 +388,8 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 {
   "compaction": {
     "enabled": true,
+    "overflowRecovery": true,
+    "thresholdPercent": 85,
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   }
@@ -394,8 +398,10 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `enabled` | `true` | Enable auto-compaction |
-| `reserveTokens` | `16384` | Tokens to reserve for LLM response |
+| `enabled` | `true` | Enable proactive threshold compaction (legacy setting name) |
+| `overflowRecovery` | `true` | Recover explicit provider overflows independently of `enabled` |
+| `thresholdPercent` | unset | Context-window usage percentage that triggers proactive compaction; valid values take precedence over `reserveTokens` |
+| `reserveTokens` | `16384` | Tokens to reserve for LLM response and summary output |
 | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
 
-Disable auto-compaction with `"enabled": false`. You can still compact manually with `/compact`.
+Set `enabled` to `false` to disable proactive threshold compaction. Overflow recovery still defaults to enabled unless `overflowRecovery` is explicitly `false`, and manual `/compact` remains independent. For backward compatibility, each global or project legacy layer with a boolean `enabled` and no `overflowRecovery` is normalized to the same boolean overflow value before the layers are merged. New proactive-compaction writes explicitly preserve the current independent overflow-recovery value. `/settings` offers threshold choices Default, 10%, 20%, 30%, 40%, 50%, 60%, 70%, 75%, 80%, 85%, 90%, and 95%. Default removes `thresholdPercent`; positive values are clamped to 1-99.

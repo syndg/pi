@@ -112,19 +112,25 @@ Set `PI_SKIP_VERSION_CHECK=1` to disable the Pi version update check. Use `--off
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `compaction.enabled` | boolean | `true` | Enable auto-compaction |
-| `compaction.reserveTokens` | number | `16384` | Tokens reserved for LLM response |
+| `compaction.enabled` | boolean | `true` | Enable proactive threshold compaction (legacy setting name) |
+| `compaction.overflowRecovery` | boolean | `true` | Compact once and retry explicit provider context overflows, independently of `enabled` |
+| `compaction.thresholdPercent` | number | - | Context-window usage percentage that triggers proactive compaction; when unset or invalid, use the legacy `reserveTokens` threshold |
+| `compaction.reserveTokens` | number | `16384` | Tokens reserved for LLM response and summary output |
 | `compaction.keepRecentTokens` | number | `20000` | Recent tokens to keep (not summarized) |
 
 ```json
 {
   "compaction": {
     "enabled": true,
+    "overflowRecovery": true,
+    "thresholdPercent": 85,
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   }
 }
 ```
+
+A finite positive `thresholdPercent` takes precedence over `reserveTokens` for proactive threshold compaction and is clamped to 1-99. `/settings` offers Default, 10%, 20%, 30%, 40%, 50%, 60%, 70%, 75%, 80%, 85%, 90%, and 95%; Default removes the percentage and restores legacy reserve-based behavior. Setting `enabled` to `false` disables only proactive threshold compaction. Overflow recovery defaults to enabled independently, and manual `/compact` remains available. For backward compatibility, each global or project legacy layer with a boolean `enabled` and no `overflowRecovery` is normalized to the same boolean overflow value before the layers are merged. New proactive-compaction writes explicitly preserve the current independent overflow-recovery value.
 
 ### Branch Summary
 
@@ -282,6 +288,7 @@ See [packages.md](packages.md) for package management details.
   "theme": "dark",
   "compaction": {
     "enabled": true,
+    "thresholdPercent": 85,
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   },

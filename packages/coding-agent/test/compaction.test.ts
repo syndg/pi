@@ -269,6 +269,40 @@ describe("estimateContextTokens", () => {
 		expect(estimate.trailingTokens).toBeGreaterThan(0);
 		expect(estimate.tokens).toBe(150 + estimate.trailingTokens);
 	});
+
+	it("invalidates retained provider usage when a newer branch summary prefixes old messages", () => {
+		const retainedAssistant = createAssistantMessage("retained response", createMockUsage(400, 100));
+		retainedAssistant.timestamp = 100;
+		const messages: AgentMessage[] = [
+			{ role: "branchSummary", summary: "new branch prefix", fromId: "old-branch", timestamp: 200 },
+			{ role: "user", content: "retained prompt", timestamp: 50 },
+			retainedAssistant,
+		];
+
+		const localEstimate = estimateContextTokens(messages);
+
+		expect(localEstimate).toMatchObject({
+			usageTokens: 0,
+			lastUsageIndex: null,
+			source: "local-estimate",
+		});
+
+		const postSummaryAssistant = createAssistantMessage("fresh response", createMockUsage(600, 100));
+		postSummaryAssistant.timestamp = 300;
+		messages.push({ role: "user", content: "fresh prompt", timestamp: 250 }, postSummaryAssistant);
+		expect(estimateContextTokens(messages)).toMatchObject({
+			tokens: 700,
+			usageTokens: 700,
+			trailingTokens: 0,
+			lastUsageIndex: 4,
+			source: "provider",
+		});
+
+		messages.push({ role: "user", content: "trailing prompt", timestamp: 350 });
+		const providerPlusLocal = estimateContextTokens(messages);
+		expect(providerPlusLocal.source).toBe("provider-plus-local-estimate");
+		expect(providerPlusLocal.tokens).toBeGreaterThan(700);
+	});
 });
 
 describe("shouldCompact", () => {
@@ -281,6 +315,47 @@ describe("shouldCompact", () => {
 
 		expect(shouldCompact(95000, 100000, settings)).toBe(true);
 		expect(shouldCompact(89000, 100000, settings)).toBe(false);
+	});
+
+	it("should prefer a configured percentage threshold over reserveTokens", () => {
+		const settings: CompactionSettings = {
+			enabled: true,
+			thresholdPercent: 85,
+			reserveTokens: 30000,
+			keepRecentTokens: 20000,
+		};
+
+		expect(shouldCompact(85000, 100000, settings)).toBe(false);
+		expect(shouldCompact(85001, 100000, settings)).toBe(true);
+	});
+
+	it("should fall back to legacy reserveTokens for unset or invalid percentages", () => {
+		for (const thresholdPercent of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const settings: CompactionSettings = {
+				enabled: true,
+				thresholdPercent,
+				reserveTokens: 10000,
+				keepRecentTokens: 20000,
+			};
+
+			expect(shouldCompact(90000, 100000, settings)).toBe(false);
+			expect(shouldCompact(90001, 100000, settings)).toBe(true);
+		}
+	});
+
+	it("should clamp positive percentage thresholds to one through ninety-nine percent", () => {
+		const settings: CompactionSettings = {
+			enabled: true,
+			thresholdPercent: 100,
+			reserveTokens: 10000,
+			keepRecentTokens: 20000,
+		};
+
+		expect(shouldCompact(99000, 100000, settings)).toBe(false);
+		expect(shouldCompact(99001, 100000, settings)).toBe(true);
+		settings.thresholdPercent = 0.5;
+		expect(shouldCompact(1000, 100000, settings)).toBe(false);
+		expect(shouldCompact(1001, 100000, settings)).toBe(true);
 	});
 
 	it("should return false when disabled", () => {

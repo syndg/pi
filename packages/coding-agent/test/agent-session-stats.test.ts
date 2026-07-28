@@ -111,12 +111,59 @@ describe("AgentSession.getSessionStats", () => {
 			expect(stats.contextUsage?.tokens).toBe(200);
 			expect(stats.contextUsage?.contextWindow).toBe(model.contextWindow);
 			expect(stats.contextUsage?.percent).toBe((200 / model.contextWindow) * 100);
+			expect(stats.contextUsage?.source).toBe("provider");
+			expect(stats.contextUsage?.compactionThreshold?.source).toBe("reserve");
 		} finally {
 			session.dispose();
 		}
 	});
 
-	it("reports unknown current context usage immediately after compaction", async () => {
+	it("reports provider-plus-local-estimate when messages trail provider usage", async () => {
+		const { session, sessionManager } = await createSession();
+
+		try {
+			sessionManager.appendMessage(createUserMessage("hello", 1));
+			sessionManager.appendMessage(createAssistantMessage("hi", 200, 2));
+			sessionManager.appendMessage(createUserMessage("trailing", 3));
+			syncAgentMessages(session, sessionManager);
+
+			const usage = session.getContextUsage();
+			expect(usage?.source).toBe("provider-plus-local-estimate");
+			expect(usage?.tokens ?? 0).toBeGreaterThan(200);
+		} finally {
+			session.dispose();
+		}
+	});
+
+	it("tracks branch-summary context provenance from local estimate to fresh provider usage", async () => {
+		const { session, sessionManager } = await createSession();
+
+		try {
+			sessionManager.branchWithSummary(null, "newer branch summary");
+			const summaryEntry = sessionManager.getEntries().find((entry) => entry.type === "branch_summary");
+			if (!summaryEntry) throw new Error("missing branch summary");
+			const summaryTimestamp = new Date(summaryEntry.timestamp).getTime();
+			sessionManager.appendMessage(createUserMessage("retained prompt", summaryTimestamp - 200));
+			sessionManager.appendMessage(createAssistantMessage("retained response", 50_000, summaryTimestamp - 100));
+			syncAgentMessages(session, sessionManager);
+
+			expect(session.getContextUsage()?.source).toBe("local-estimate");
+
+			sessionManager.appendMessage(createUserMessage("fresh prompt", summaryTimestamp + 100));
+			sessionManager.appendMessage(createAssistantMessage("fresh response", 900, summaryTimestamp + 200));
+			syncAgentMessages(session, sessionManager);
+			expect(session.getContextUsage()).toMatchObject({ tokens: 900, source: "provider" });
+
+			sessionManager.appendMessage(createUserMessage("trailing prompt", summaryTimestamp + 300));
+			syncAgentMessages(session, sessionManager);
+			expect(session.getContextUsage()?.source).toBe("provider-plus-local-estimate");
+			expect(session.getContextUsage()?.tokens ?? 0).toBeGreaterThan(900);
+		} finally {
+			session.dispose();
+		}
+	});
+
+	it("reports an explicit local estimate immediately after compaction", async () => {
 		const { session, sessionManager } = await createSession();
 
 		try {
@@ -129,11 +176,15 @@ describe("AgentSession.getSessionStats", () => {
 			syncAgentMessages(session, sessionManager);
 
 			const stats = session.getSessionStats();
-			// Totals cover ALL entries, including history compacted away (180k + 195k).
 			expect(stats.tokens.input).toBe(375_000);
-			expect(stats.contextUsage).toBeDefined();
-			expect(stats.contextUsage?.tokens).toBeNull();
-			expect(stats.contextUsage?.percent).toBeNull();
+			expect(stats.contextUsage?.tokens).toBeTypeOf("number");
+			expect(stats.contextUsage?.percent).toBeTypeOf("number");
+			expect(stats.contextUsage?.source).toBe("local-estimate");
+			expect(stats.contextUsage?.compactionThreshold).toEqual({
+				tokens: model.contextWindow - 16_384,
+				source: "reserve",
+				reserveTokens: 16_384,
+			});
 		} finally {
 			session.dispose();
 		}
@@ -148,8 +199,9 @@ describe("AgentSession.getSessionStats", () => {
 			const keptUserId = sessionManager.appendMessage(createUserMessage("second", 3));
 			sessionManager.appendMessage(createAssistantMessage("response2", 195_000, 4));
 			sessionManager.appendCompaction("summary", keptUserId, 195_000);
-			sessionManager.appendMessage(createUserMessage("third", 5));
-			sessionManager.appendMessage(createAssistantMessage("response3", 25_000, 6));
+			const postCompactionTimestamp = Date.now() + 1000;
+			sessionManager.appendMessage(createUserMessage("third", postCompactionTimestamp));
+			sessionManager.appendMessage(createAssistantMessage("response3", 25_000, postCompactionTimestamp + 1));
 			syncAgentMessages(session, sessionManager);
 
 			const stats = session.getSessionStats();
@@ -158,6 +210,7 @@ describe("AgentSession.getSessionStats", () => {
 			expect(stats.contextUsage).toBeDefined();
 			expect(stats.contextUsage?.tokens).toBe(25_000);
 			expect(stats.contextUsage?.percent).toBe((25_000 / model.contextWindow) * 100);
+			expect(stats.contextUsage?.source).toBe("provider");
 		} finally {
 			session.dispose();
 		}
@@ -266,16 +319,18 @@ describe("AgentSession.getSessionStats", () => {
 			const keptUserId = sessionManager.appendMessage(createUserMessage("second", 3));
 			sessionManager.appendMessage(createAssistantMessage("response2", 195_000, 4));
 			sessionManager.appendCompaction("summary", keptUserId, 195_000);
-			sessionManager.appendMessage(createUserMessage("third", 5));
-			sessionManager.appendMessage(createAssistantMessage("response3", 25_000, 6));
-			sessionManager.appendMessage(createUserMessage("continue", 7));
-			sessionManager.appendMessage(createAssistantMessage("partial", 0, 8));
+			const postCompactionTimestamp = Date.now() + 1000;
+			sessionManager.appendMessage(createUserMessage("third", postCompactionTimestamp));
+			sessionManager.appendMessage(createAssistantMessage("response3", 25_000, postCompactionTimestamp + 1));
+			sessionManager.appendMessage(createUserMessage("continue", postCompactionTimestamp + 2));
+			sessionManager.appendMessage(createAssistantMessage("partial", 0, postCompactionTimestamp + 3));
 			syncAgentMessages(session, sessionManager);
 
 			const stats = session.getSessionStats();
 			expect(stats.contextUsage).toBeDefined();
 			expect(stats.contextUsage?.tokens).not.toBeNull();
 			expect(stats.contextUsage?.tokens ?? 0).toBeGreaterThan(25_000);
+			expect(stats.contextUsage?.source).toBe("provider-plus-local-estimate");
 		} finally {
 			session.dispose();
 		}
