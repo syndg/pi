@@ -89,6 +89,7 @@ export interface CompactionResult<T = unknown> {
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	/** Approximate tokens in the rebuilt message list only; excludes system prompt and active tool schemas. */
 	estimatedTokensAfter?: number;
 	/** Usage from the LLM call(s) that generated this summary, if available */
 	usage?: Usage;
@@ -125,12 +126,15 @@ function combineUsage(first: Usage, second: Usage): Usage {
 
 export interface CompactionSettings {
 	enabled: boolean;
+	overflowRecovery?: boolean;
+	thresholdPercent?: number;
 	reserveTokens: number;
 	keepRecentTokens: number;
 }
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
+	overflowRecovery: true,
 	reserveTokens: 16384,
 	keepRecentTokens: 20000,
 };
@@ -180,19 +184,35 @@ export function getLastAssistantUsage(entries: SessionEntry[]): Usage | undefine
 	return undefined;
 }
 
+export type ContextUsageSource = "provider" | "provider-plus-local-estimate" | "local-estimate" | "unknown";
+
 export interface ContextUsageEstimate {
 	tokens: number;
 	usageTokens: number;
 	trailingTokens: number;
 	lastUsageIndex: number | null;
+	source: Exclude<ContextUsageSource, "unknown">;
 }
 
 function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; index: number } | undefined {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const usage = getAssistantUsage(messages[i]);
-		if (usage) return { usage, index: i };
+	let latestPrefixTimestamp = Number.NEGATIVE_INFINITY;
+	let usageInfo: { usage: Usage; index: number } | undefined;
+
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i];
+		if (message.role === "assistant") {
+			const assistant = message as AssistantMessage;
+			// Synthetic prefixes can be newer than retained messages that follow them.
+			// Usage from those older responses does not describe the rebuilt prefix.
+			if (assistant.timestamp >= latestPrefixTimestamp) {
+				const usage = getAssistantUsage(assistant);
+				if (usage) usageInfo = { usage, index: i };
+			}
+		}
+		latestPrefixTimestamp = Math.max(latestPrefixTimestamp, message.timestamp);
 	}
-	return undefined;
+
+	return usageInfo;
 }
 
 /**
@@ -212,6 +232,7 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 			usageTokens: 0,
 			trailingTokens: estimated,
 			lastUsageIndex: null,
+			source: "local-estimate",
 		};
 	}
 
@@ -226,15 +247,41 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 		usageTokens,
 		trailingTokens,
 		lastUsageIndex: usageInfo.index,
+		source: usageInfo.index === messages.length - 1 ? "provider" : "provider-plus-local-estimate",
 	};
 }
 
-/**
- * Check if compaction should trigger based on context usage.
- */
+export type ResolvedCompactionThreshold =
+	| { tokens: number; source: "percentage"; percentage: number }
+	| { tokens: number; source: "reserve"; reserveTokens: number };
+
+/** Resolve the proactive compaction limit and the normalized setting that produced it. */
+export function resolveCompactionThreshold(
+	contextWindow: number,
+	settings: Pick<CompactionSettings, "thresholdPercent" | "reserveTokens">,
+): ResolvedCompactionThreshold {
+	const normalizedContextWindow = Number.isFinite(contextWindow) && contextWindow > 0 ? Math.floor(contextWindow) : 0;
+	const percentage = settings.thresholdPercent;
+	if (typeof percentage === "number" && Number.isFinite(percentage) && percentage > 0) {
+		const normalizedPercentage = Math.min(99, Math.max(1, percentage));
+		return {
+			tokens: Math.floor(normalizedContextWindow * (normalizedPercentage / 100)),
+			source: "percentage",
+			percentage: normalizedPercentage,
+		};
+	}
+
+	const reserveTokens =
+		Number.isFinite(settings.reserveTokens) && settings.reserveTokens >= 0
+			? Math.floor(settings.reserveTokens)
+			: DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+	return { tokens: Math.max(0, normalizedContextWindow - reserveTokens), source: "reserve", reserveTokens };
+}
+
+/** Check whether proactive compaction should trigger for the resolved limit. */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
-	return contextTokens > contextWindow - settings.reserveTokens;
+	return contextTokens > resolveCompactionThreshold(contextWindow, settings).tokens;
 }
 
 // ============================================================================

@@ -62,6 +62,7 @@ import {
 	estimateTokens,
 	generateBranchSummary,
 	prepareCompaction,
+	resolveCompactionThreshold,
 	shouldCompact,
 } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
@@ -100,7 +101,12 @@ import type { ModelRuntime } from "./model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
-import { CURRENT_SESSION_VERSION, getLatestCompactionEntry, type SessionHeader } from "./session-manager.ts";
+import {
+	CURRENT_SESSION_VERSION,
+	getLatestCompactionEntry,
+	type SessionHeader,
+	sessionEntryToContextMessages,
+} from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
@@ -289,6 +295,72 @@ function estimateMessagesTokens(messages: AgentMessage[]): number {
 		tokens += estimateTokens(message);
 	}
 	return tokens;
+}
+
+function stringifyModelVisibleTool(tool: AgentTool): string {
+	const seen = new WeakSet<object>();
+	try {
+		return (
+			JSON.stringify(
+				{ name: tool.name, description: tool.description, parameters: tool.parameters },
+				(_key, value: unknown) => {
+					if (typeof value === "function" || typeof value === "symbol" || value === undefined) return undefined;
+					if (typeof value === "bigint") return value.toString();
+					if (typeof value === "object" && value !== null) {
+						if (seen.has(value)) return "[Circular]";
+						seen.add(value);
+					}
+					return value;
+				},
+			) ?? ""
+		);
+	} catch {
+		return JSON.stringify({ name: tool.name, description: tool.description, parameters: "[unserializable]" });
+	}
+}
+
+/** Estimate the complete model-visible context without traversing executable tool fields. */
+function estimateAgentContextTokens(state: Pick<AgentState, "messages" | "systemPrompt" | "tools">): number {
+	let tokens = estimateMessagesTokens(state.messages);
+	tokens += Math.ceil(state.systemPrompt.length / 4);
+	for (const tool of state.tools) tokens += Math.ceil(stringifyModelVisibleTool(tool).length / 4);
+	return tokens;
+}
+
+function isFiniteNonNegative(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function invalidUsageField(value: unknown): string | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return "usage";
+	const usage = value as Record<string, unknown>;
+	for (const field of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
+		if (!isFiniteNonNegative(usage[field])) return `usage.${field}`;
+	}
+	for (const field of ["cacheWrite1h", "reasoning"] as const) {
+		if (usage[field] !== undefined && !isFiniteNonNegative(usage[field])) return `usage.${field}`;
+	}
+	if (typeof usage.cost !== "object" || usage.cost === null || Array.isArray(usage.cost)) return "usage.cost";
+	const cost = usage.cost as Record<string, unknown>;
+	for (const field of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+		if (!isFiniteNonNegative(cost[field])) return `usage.cost.${field}`;
+	}
+	return undefined;
+}
+
+function isJsonCompatible(value: unknown, ancestors = new Set<object>()): boolean {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+	if (typeof value === "number") return Number.isFinite(value);
+	if (typeof value !== "object") return false;
+	if (ancestors.has(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) return false;
+	ancestors.add(value);
+	const compatible = Array.isArray(value)
+		? value.every((item) => isJsonCompatible(item, ancestors))
+		: Object.values(value).every((item) => isJsonCompatible(item, ancestors));
+	ancestors.delete(value);
+	return compatible;
 }
 
 // ============================================================================
@@ -1782,6 +1854,57 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	private _validateExtensionCompaction(result: unknown, branchEntries: SessionEntry[]): CompactionResult | undefined {
+		let error: string | undefined;
+		try {
+			if (typeof result !== "object" || result === null || Array.isArray(result)) {
+				error = "result must be a non-null record";
+			} else {
+				const candidate = result as Record<string, unknown>;
+				if (typeof candidate.summary !== "string" || candidate.summary.trim().length === 0) {
+					error = "summary must be a non-empty string";
+				} else if (typeof candidate.firstKeptEntryId !== "string" || candidate.firstKeptEntryId.length === 0) {
+					error = "firstKeptEntryId must be a non-empty string";
+				} else if (!isFiniteNonNegative(candidate.tokensBefore)) {
+					error = "tokensBefore must be a finite non-negative number";
+				} else if (
+					candidate.estimatedTokensAfter !== undefined &&
+					!isFiniteNonNegative(candidate.estimatedTokensAfter)
+				) {
+					error = "estimatedTokensAfter must be a finite non-negative number when provided";
+				} else if (candidate.usage !== undefined && invalidUsageField(candidate.usage) !== undefined) {
+					error = "usage token and cost fields must be finite non-negative numbers";
+				} else if (candidate.details !== undefined && !isJsonCompatible(candidate.details)) {
+					error = "details must contain only JSON-compatible values";
+				} else {
+					const activeEntries = this.sessionManager.buildContextEntries();
+					const boundaryIndex = activeEntries.findIndex((entry) => entry.id === candidate.firstKeptEntryId);
+					const branchEntry = branchEntries.find((entry) => entry.id === candidate.firstKeptEntryId);
+					if (!branchEntry || boundaryIndex < 0 || branchEntry.type === "compaction") {
+						error = "firstKeptEntryId must identify a retained entry on the active branch";
+					} else {
+						const firstRetainedMessage = activeEntries
+							.slice(boundaryIndex)
+							.flatMap(sessionEntryToContextMessages)[0];
+						if (!firstRetainedMessage || firstRetainedMessage.role === "toolResult") {
+							error = "firstKeptEntryId does not form a structurally valid retained boundary";
+						}
+					}
+				}
+			}
+		} catch (validationError) {
+			error = `result could not be validated: ${validationError instanceof Error ? validationError.message : String(validationError)}`;
+		}
+
+		if (!error) return result as CompactionResult;
+		this._extensionRunner.emitError({
+			extensionPath: "<runtime>",
+			event: "session_before_compact",
+			error: `Invalid extension compaction result: ${error}; falling back to native compaction`,
+		});
+		return undefined;
+	}
+
 	/**
 	 * Manually compact the session context.
 	 * Aborts current agent operation first.
@@ -1830,9 +1953,9 @@ export class AgentSession {
 					throw new Error("Compaction cancelled");
 				}
 
-				if (result?.compaction) {
-					extensionCompaction = result.compaction;
-					fromExtension = true;
+				if (result?.compaction !== undefined) {
+					extensionCompaction = this._validateExtensionCompaction(result.compaction, pathEntries);
+					fromExtension = extensionCompaction !== undefined;
 				}
 			}
 
@@ -1961,7 +2084,6 @@ export class AgentSession {
 	 */
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings();
-		if (!settings.enabled) return false;
 
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
@@ -1991,7 +2113,11 @@ export class AgentSession {
 		// A successful response over the configured window should compact but must not retry: the
 		// assistant answer already completed and agent.continue() cannot continue from an assistant.
 		const recoverableLength = sameModel && isRecoverableLength(assistantMessage, this.model?.maxTokens ?? 0);
-		if (sameModel && (isContextOverflow(assistantMessage, contextWindow) || recoverableLength)) {
+		if (
+			settings.overflowRecovery &&
+			sameModel &&
+			(isContextOverflow(assistantMessage, contextWindow) || recoverableLength)
+		) {
 			const willRetry = assistantMessage.stopReason !== "stop";
 
 			if (!willRetry) {
@@ -2102,9 +2228,9 @@ export class AgentSession {
 					return false;
 				}
 
-				if (extensionResult?.compaction) {
-					extensionCompaction = extensionResult.compaction;
-					fromExtension = true;
+				if (extensionResult?.compaction !== undefined) {
+					extensionCompaction = this._validateExtensionCompaction(extensionResult.compaction, pathEntries);
+					fromExtension = extensionCompaction !== undefined;
 				}
 			}
 
@@ -2159,6 +2285,12 @@ export class AgentSession {
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
 			const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
+			const estimatedContextTokensAfter = estimateAgentContextTokens(this.agent.state);
+			const retryWouldOverflow =
+				reason === "overflow" &&
+				willRetry &&
+				estimatedContextTokensAfter > (this.model.contextWindow ?? Number.POSITIVE_INFINITY);
+			const effectiveWillRetry = willRetry && !retryWouldOverflow;
 
 			// Get the saved compaction entry for the extension event
 			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
@@ -2171,7 +2303,7 @@ export class AgentSession {
 					compactionEntry: savedCompactionEntry,
 					fromExtension,
 					reason,
-					willRetry,
+					willRetry: effectiveWillRetry,
 				});
 			}
 
@@ -2183,9 +2315,18 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			this._emit({
+				type: "compaction_end",
+				reason,
+				result,
+				aborted: false,
+				willRetry: effectiveWillRetry,
+				errorMessage: retryWouldOverflow
+					? "Context overflow recovery compacted once, but the retained context still exceeds the model context window; not retrying."
+					: undefined,
+			});
 
-			if (willRetry) {
+			if (effectiveWillRetry) {
 				const messages = this.agent.state.messages;
 				const lastMsg = messages[messages.length - 1];
 				// The overflow response was persisted on message_end before _checkCompaction() removed it
@@ -2196,6 +2337,12 @@ export class AgentSession {
 					this.agent.state.messages = messages.slice(0, -1);
 				}
 				return true;
+			}
+
+			if (retryWouldOverflow) {
+				// Keep queued messages intact for an explicit later recovery, but do not
+				// let their presence turn a vetoed overflow retry into agent.continue().
+				return false;
 			}
 
 			// Auto-compaction can complete while follow-up/steering/custom messages are waiting.
@@ -3178,14 +3325,18 @@ export class AgentSession {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 
-		// After compaction, the last assistant usage reflects pre-compaction context size.
-		// We can only trust usage from an assistant that responded after the latest compaction.
-		// If no such assistant exists, context token count is unknown until the next LLM response.
+		const compactionThreshold = resolveCompactionThreshold(
+			contextWindow,
+			this.settingsManager.getCompactionSettings(),
+		);
+
+		// Provider usage retained across a compaction describes the old context. Until a
+		// provider response observes the rebuilt context, report a local estimate with
+		// explicit provenance rather than either reusing stale usage or returning unknown.
 		const branchEntries = this.sessionManager.getBranch();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 
 		if (latestCompaction) {
-			// Check if there's a valid assistant usage after the compaction boundary
 			const compactionIndex = branchEntries.lastIndexOf(latestCompaction);
 			let hasPostCompactionUsage = false;
 			for (let i = branchEntries.length - 1; i > compactionIndex; i--) {
@@ -3193,8 +3344,7 @@ export class AgentSession {
 				if (entry.type === "message" && entry.message.role === "assistant") {
 					const assistant = entry.message;
 					if (assistant.stopReason !== "aborted" && assistant.stopReason !== "error") {
-						const contextTokens = calculateContextTokens(assistant.usage);
-						if (contextTokens > 0) {
+						if (calculateContextTokens(assistant.usage) > 0) {
 							hasPostCompactionUsage = true;
 							break;
 						}
@@ -3203,17 +3353,25 @@ export class AgentSession {
 			}
 
 			if (!hasPostCompactionUsage) {
-				return { tokens: null, contextWindow, percent: null };
+				const tokens = estimateAgentContextTokens(this.agent.state);
+				return {
+					tokens,
+					contextWindow,
+					percent: (tokens / contextWindow) * 100,
+					compactionThreshold,
+					source: "local-estimate",
+				};
 			}
 		}
 
 		const estimate = estimateContextTokens(this.messages);
-		const percent = (estimate.tokens / contextWindow) * 100;
-
+		const tokens = estimate.lastUsageIndex === null ? estimateAgentContextTokens(this.agent.state) : estimate.tokens;
 		return {
-			tokens: estimate.tokens,
+			tokens,
 			contextWindow,
-			percent,
+			percent: (tokens / contextWindow) * 100,
+			compactionThreshold,
+			source: estimate.source,
 		};
 	}
 

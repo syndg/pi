@@ -4379,6 +4379,8 @@ export class InteractiveMode {
 			selector = new SettingsSelectorComponent(
 				{
 					autoCompact: this.session.autoCompactionEnabled,
+					overflowRecovery: this.settingsManager.getCompactionOverflowRecovery(),
+					compactionThresholdPercent: this.settingsManager.getCompactionThresholdPercent(),
 					showImages: this.settingsManager.getShowImages(),
 					imageWidthCells: this.settingsManager.getImageWidthCells(),
 					autoResizeImages: this.settingsManager.getImageAutoResize(),
@@ -4417,6 +4419,12 @@ export class InteractiveMode {
 					onAutoCompactChange: (enabled) => {
 						this.session.setAutoCompactionEnabled(enabled);
 						this.footer.setAutoCompactEnabled(enabled);
+					},
+					onOverflowRecoveryChange: (enabled) => {
+						this.settingsManager.setCompactionOverflowRecovery(enabled);
+					},
+					onCompactionThresholdPercentChange: (thresholdPercent) => {
+						this.settingsManager.setCompactionThresholdPercent(thresholdPercent);
 					},
 					onShowImagesChange: (enabled) => {
 						this.settingsManager.setShowImages(enabled);

@@ -1,9 +1,11 @@
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
 	type Model,
 } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
 import { createHarness, getUserTexts, type Harness } from "./harness.ts";
@@ -21,6 +23,20 @@ function createUsage(totalTokens: number) {
 		cacheWrite: 0,
 		totalTokens,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
+const hugeToolParameters = Type.Object({
+	payload: Type.String({ description: "x".repeat(1200) }),
+});
+
+function createHugeSchemaTool(): AgentTool<typeof hugeToolParameters, Record<string, never>> {
+	return {
+		name: "huge_schema",
+		label: "Huge schema",
+		description: "Tool with a deliberately large model-visible schema",
+		parameters: hugeToolParameters,
+		execute: async () => ({ content: [{ type: "text", text: "unused" }], details: {} }),
 	};
 }
 
@@ -182,6 +198,62 @@ describe("AgentSession compaction characterization", () => {
 
 		expect(getUserTexts(harness)).toContain("queued after compaction");
 		expect(harness.session.getLastAssistantText()).toBe("queued response");
+	});
+
+	it.each([
+		"null result",
+		"empty summary",
+		"invalid boundary",
+		"circular details",
+		"null usage",
+		"NaN token usage",
+		"NaN cost usage",
+	])("falls back to native compaction for malformed extension %s", async (malformation) => {
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => {
+						const base = {
+							summary: "extension summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						};
+						let malformed: unknown = base;
+						if (malformation === "null result") malformed = null;
+						if (malformation === "empty summary") malformed = { ...base, summary: "" };
+						if (malformation === "invalid boundary") malformed = { ...base, firstKeptEntryId: "missing" };
+						if (malformation === "circular details") {
+							const details: Record<string, unknown> = {};
+							details.self = details;
+							malformed = { ...base, details };
+						}
+						if (malformation === "null usage") malformed = { ...base, usage: null };
+						if (malformation === "NaN token usage") {
+							malformed = { ...base, usage: { ...createUsage(10), input: Number.NaN } };
+						}
+						if (malformation === "NaN cost usage") {
+							malformed = {
+								...base,
+								usage: { ...createUsage(10), cost: { ...createUsage(10).cost, total: Number.NaN } },
+							};
+						}
+						return { compaction: malformed as never };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		const getStreamCallCount = useSummaryStreamFn(harness, "native fallback summary");
+
+		const result = await harness.session.compact();
+
+		expect(result.summary).toContain("native fallback summary");
+		expect(getStreamCallCount()).toBe(1);
+		const compactionEntry = harness.sessionManager.getEntries().find((entry) => entry.type === "compaction");
+		expect(compactionEntry?.type === "compaction" ? compactionEntry.fromHook : undefined).toBe(false);
 	});
 
 	it("throws when compacting without a model", async () => {
@@ -474,6 +546,111 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.faux.state.callCount).toBe(1);
 	});
 
+	it("does not recover overflows when overflow recovery is disabled", async () => {
+		const harness = await createHarness({ settings: { compaction: { enabled: false, overflowRecovery: false } } });
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" })]);
+
+		await expect(harness.session.prompt("hello")).resolves.toBeUndefined();
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+	});
+
+	it("vetoes an oversized overflow retry before public events and preserves queued messages", async () => {
+		const compactWillRetry: boolean[] = [];
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 200, maxTokens: 100 }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => {
+						return {
+							compaction: {
+								summary: "x".repeat(1000),
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+					pi.on("session_compact", (event) => {
+						compactWillRetry.push(event.willRetry);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.session.agent.followUp({
+			role: "custom",
+			customType: "test",
+			content: [{ type: "text", text: "queued recovery" }],
+			display: false,
+			timestamp: Date.now(),
+		});
+		const sessionInternals = harness.session as unknown as SessionWithCompactionInternals;
+
+		await expect(sessionInternals._runAutoCompaction("overflow", true)).resolves.toBe(false);
+
+		expect(harness.eventsOfType("compaction_end").at(-1)?.result?.summary).toBe("x".repeat(1000));
+		expect(harness.faux.state.callCount).toBe(0);
+		expect(compactWillRetry).toEqual([false]);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "overflow",
+			willRetry: false,
+			errorMessage:
+				"Context overflow recovery compacted once, but the retained context still exceeds the model context window; not retrying.",
+		});
+		expect(harness.session.agent.hasQueuedMessages()).toBe(true);
+	});
+
+	it.each(["system prompt", "tool schema"] as const)(
+		"includes a huge %s when vetoing overflow retry and does not continue the provider",
+		async (overhead) => {
+			const hugeTool = createHugeSchemaTool();
+			const harness = await createHarness({
+				settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+				models: [{ id: "faux-1", contextWindow: 200, maxTokens: 100 }],
+				tools: overhead === "tool schema" ? [hugeTool] : undefined,
+				initialActiveToolNames: overhead === "tool schema" ? [hugeTool.name] : [],
+				extensionFactories: [
+					(pi) => {
+						if (overhead === "system prompt") {
+							pi.on("before_agent_start", (event) => ({
+								systemPrompt: `${event.systemPrompt}\n${"x".repeat(1200)}`,
+							}));
+						}
+						pi.on("session_before_compact", (event) => ({
+							compaction: {
+								summary: "short summary",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						}));
+					},
+				],
+			});
+			harnesses.push(harness);
+			seedCompactableSession(harness);
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+				fauxAssistantMessage("unexpected provider continue"),
+			]);
+
+			await expect(harness.session.prompt("trigger overflow")).resolves.toBeUndefined();
+
+			const compactionEnd = harness.eventsOfType("compaction_end").at(-1);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(compactionEnd?.result?.estimatedTokensAfter).toBeLessThan(200);
+			expect(compactionEnd).toMatchObject({ reason: "overflow", willRetry: false });
+			expect(harness.session.getContextUsage()).toMatchObject({ source: "local-estimate" });
+			expect(harness.session.getContextUsage()?.tokens ?? 0).toBeGreaterThan(200);
+		},
+	);
+
 	it("ignores stale pre-compaction assistant usage on pre-prompt checks", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
@@ -612,7 +789,10 @@ describe("AgentSession compaction characterization", () => {
 			models: [{ id: "faux-1", contextWindow: 200_000 }],
 		});
 		harnesses.push(belowThresholdHarness);
-		const disabledHarness = await createHarness({ settings: { compaction: { enabled: false } } });
+		const disabledHarness = await createHarness({
+			settings: { compaction: { enabled: false } },
+			models: [{ id: "faux-1", contextWindow: 2_000_000 }],
+		});
 		harnesses.push(disabledHarness);
 
 		const belowThresholdInternals = belowThresholdHarness.session as unknown as SessionWithCompactionInternals;

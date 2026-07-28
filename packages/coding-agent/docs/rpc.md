@@ -408,7 +408,7 @@ Response:
 }
 ```
 
-`estimatedTokensAfter` is a heuristic estimate over the rebuilt message context immediately after compaction, not a provider-exact token count. `usage` reports the LLM call or calls that generated the summary and may be omitted by custom compaction handlers.
+`estimatedTokensAfter` is a heuristic estimate over the rebuilt message list immediately after compaction; for API compatibility it excludes the system prompt and active tool schemas and is not provider-exact. Retry viability and local context-usage reporting separately include that prefix overhead. `usage` reports the LLM call or calls that generated the summary and may be omitted by custom compaction handlers.
 
 #### set_auto_compaction
 
@@ -561,15 +561,17 @@ Response:
     "contextUsage": {
       "tokens": 60000,
       "contextWindow": 200000,
-      "percent": 30
+      "percent": 30,
+      "compactionThreshold": { "tokens": 183616, "source": "reserve", "reserveTokens": 16384 },
+      "source": "provider"
     }
   }
 }
 ```
 
-`tokens` and `cost` include assistant messages, usage reported by tools, and compaction/branch-summary generation across the full session. `contextUsage` contains the actual current context-window estimate used for compaction and footer display.
+`tokens` and `cost` include assistant messages, usage reported by tools, and compaction/branch-summary generation across the full session. `contextUsage` contains the current context-window estimate used for compaction and footer display, its provenance, and the resolved proactive compaction threshold.
 
-`contextUsage` is omitted when no model or context window is available. `contextUsage.tokens` and `contextUsage.percent` are `null` immediately after compaction until a fresh post-compaction assistant response provides valid usage data.
+`contextUsage` is omitted when no model or context window is available. Immediately after compaction, core sessions report a local estimate with `source: "local-estimate"`; a later successful assistant response restores provider-anchored provenance. The additive `source` and `compactionThreshold` fields may be absent in older clients or custom implementations.
 
 #### export_html
 
@@ -1060,7 +1062,7 @@ The `reason` field is `"manual"`, `"threshold"`, or `"overflow"`.
 }
 ```
 
-If `reason` was `"overflow"` and compaction succeeds, `willRetry` is `true` and the agent will automatically retry the prompt.
+If `reason` was `"overflow"`, `willRetry` is `true` only when the agent will actually retry the prompt. If the rebuilt context estimate still exceeds the model context window, `willRetry` is `false`, no automatic provider request is made, queued messages remain pending, and `errorMessage` explains the veto.
 
 If compaction was aborted, `result` is `null` and `aborted` is `true`.
 
