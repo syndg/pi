@@ -4,7 +4,8 @@
 
 ### Added
 
-- Added opt-in fullscreen terminal settings, configurable transcript navigation, and a themed clickable jump-to-bottom button while retaining native terminal scrollback by default.
+- Added opt-in fullscreen terminal settings, configurable transcript navigation, viewport-local selection with OSC 52 copy-on-release, and a themed clickable jump-to-bottom button while retaining native terminal scrollback by default.
+- Added percentage-based proactive compaction thresholds, independent overflow-recovery control, resolved threshold and context-usage provenance for extensions, validated custom-compaction fallback, and oversized overflow-retry protection.
 
 ## [0.82.1] - 2026-07-25
 

@@ -108,6 +108,10 @@ export class FullscreenLayout {
 		return this.scrollbarGeometry ? { ...this.scrollbarGeometry } : undefined;
 	}
 
+	getScrollbarReservedColumn(): number | undefined {
+		return this.scrollbar !== "never" && this.geometry.width > 0 ? this.geometry.width - 1 : undefined;
+	}
+
 	scrollToScrollbar(row: number, thumbOffset: number): boolean {
 		const scrollbar = this.scrollbarGeometry;
 		if (!scrollbar) return false;

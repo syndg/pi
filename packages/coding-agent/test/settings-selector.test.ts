@@ -12,6 +12,8 @@ import { stripAnsi } from "../src/utils/ansi.ts";
 function createConfig(overrides: Partial<SettingsConfig> = {}): SettingsConfig {
 	return {
 		autoCompact: true,
+		overflowRecovery: true,
+		compactionThresholdPercent: undefined,
 		showImages: true,
 		imageWidthCells: 60,
 		autoResizeImages: true,
@@ -51,6 +53,8 @@ function createConfig(overrides: Partial<SettingsConfig> = {}): SettingsConfig {
 function createCallbacks(overrides: Partial<SettingsCallbacks> = {}): SettingsCallbacks {
 	return {
 		onAutoCompactChange: () => {},
+		onOverflowRecoveryChange: () => {},
+		onCompactionThresholdPercentChange: () => {},
 		onShowImagesChange: () => {},
 		onImageWidthCellsChange: () => {},
 		onAutoResizeImagesChange: () => {},
@@ -91,6 +95,47 @@ function search(selector: SettingsSelectorComponent, query: string): void {
 	}
 }
 
+describe("SettingsSelectorComponent compaction threshold", () => {
+	beforeAll(() => {
+		initTheme("dark");
+	});
+
+	beforeEach(() => {
+		setKeybindings(new KeybindingsManager());
+	});
+
+	it("shows Default and cycles through the exact OMP percentage choices", () => {
+		const onCompactionThresholdPercentChange = vi.fn();
+		const selector = new SettingsSelectorComponent(
+			createConfig(),
+			createCallbacks({ onCompactionThresholdPercentChange }),
+		);
+
+		search(selector, "compactionthreshold");
+		const output = stripAnsi(selector.render(120).join("\n"));
+		expect(output).toContain("Compaction threshold");
+		expect(output).toContain("Default");
+		expect(output).toContain("reserve tokens");
+
+		for (const thresholdPercent of [10, 20, 30, 40, 50, 60, 70, 75, 80, 85, 90, 95, undefined]) {
+			selector.getSettingsList().handleInput("\n");
+			expect(onCompactionThresholdPercentChange).toHaveBeenLastCalledWith(thresholdPercent);
+		}
+	});
+
+	it("wraps the last percentage choice back to Default", () => {
+		const onCompactionThresholdPercentChange = vi.fn();
+		const selector = new SettingsSelectorComponent(
+			createConfig({ compactionThresholdPercent: 95 }),
+			createCallbacks({ onCompactionThresholdPercentChange }),
+		);
+
+		search(selector, "compactionthreshold");
+		selector.getSettingsList().handleInput("\n");
+		expect(onCompactionThresholdPercentChange).toHaveBeenCalledWith(undefined);
+	});
+});
+
 describe("SettingsSelectorComponent fullscreen terminal settings", () => {
 	beforeAll(() => {
 		initTheme("dark");
@@ -120,7 +165,7 @@ describe("SettingsSelectorComponent fullscreen terminal settings", () => {
 
 		search(selector, "fullscreenmouse");
 		const output = stripAnsi(selector.render(120).join("\n"));
-		expect(output).toContain("disable to preserve terminal selection");
+		expect(output).toContain("OSC 52 copy");
 
 		selector.getSettingsList().handleInput("\n");
 		expect(onFullscreenMouseChange).toHaveBeenCalledWith(false);

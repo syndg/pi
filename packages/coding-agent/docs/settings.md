@@ -110,19 +110,25 @@ Set `PI_SKIP_VERSION_CHECK=1` to disable the Pi version update check. Use `--off
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `compaction.enabled` | boolean | `true` | Enable auto-compaction |
-| `compaction.reserveTokens` | number | `16384` | Tokens reserved for LLM response |
+| `compaction.enabled` | boolean | `true` | Enable proactive threshold compaction (legacy setting name) |
+| `compaction.overflowRecovery` | boolean | `true` | Compact once and retry explicit provider context overflows, independently of `enabled` |
+| `compaction.thresholdPercent` | number | - | Context-window usage percentage that triggers proactive compaction; when unset or invalid, use the legacy `reserveTokens` threshold |
+| `compaction.reserveTokens` | number | `16384` | Tokens reserved for LLM response and summary output |
 | `compaction.keepRecentTokens` | number | `20000` | Recent tokens to keep (not summarized) |
 
 ```json
 {
   "compaction": {
     "enabled": true,
+    "overflowRecovery": true,
+    "thresholdPercent": 85,
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   }
 }
 ```
+
+A finite positive `thresholdPercent` takes precedence over `reserveTokens` for proactive threshold compaction and is clamped to 1-99. `/settings` offers Default, 10%, 20%, 30%, 40%, 50%, 60%, 70%, 75%, 80%, 85%, 90%, and 95%; Default removes the percentage and restores legacy reserve-based behavior. Setting `enabled` to `false` disables only proactive threshold compaction. Overflow recovery defaults to enabled independently, and manual `/compact` remains available. For backward compatibility, each global or project legacy layer with a boolean `enabled` and no `overflowRecovery` is normalized to the same boolean overflow value before the layers are merged. New proactive-compaction writes explicitly preserve the current independent overflow-recovery value.
 
 ### Branch Summary
 
@@ -179,12 +185,12 @@ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explic
 | `terminal.imageWidthCells` | number | `60` | Preferred inline image width in terminal cells |
 | `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when native-scrollback content shrinks (can cause flicker); ignored in fullscreen |
 | `terminal.screenMode` | string | `"native-scrollback"` | Terminal screen mode: `"native-scrollback"` or `"fullscreen"`. Startup-only; changing it requires a restart |
-| `terminal.fullscreenMouse` | boolean | `true` | Capture wheel and click input in fullscreen mode. Disable to preserve normal terminal selection behavior |
+| `terminal.fullscreenMouse` | boolean | `true` | Capture wheel, click, scrollbar, and Pi-owned drag-selection input in fullscreen mode; completed selections are copied through OSC 52 |
 | `terminal.fullscreenScrollbar` | string | `"auto"` | Fullscreen transcript scrollbar policy: `"auto"`, `"always"`, or `"never"` |
 | `images.autoResize` | boolean | `true` | Resize images to 2000x2000 max |
 | `images.blockImages` | boolean | `false` | Block all images from being sent to LLM |
 
-`terminal.screenMode` changes are saved for the next launch; Pi does not switch terminal buffers while running. Unknown values visibly warn and safely fall back to `"native-scrollback"`. Fullscreen mouse capture and scrollbar policy update immediately. Mouse capture can interfere with terminal-native text selection, so disable `terminal.fullscreenMouse` when selection is more important than wheel and click handling.
+`terminal.screenMode` changes are saved for the next launch; Pi does not switch terminal buffers while running. Unknown values visibly warn and safely fall back to `"native-scrollback"`. Fullscreen mouse capture and scrollbar policy update immediately. With capture enabled, Pi owns wheel, click, scrollbar, and viewport-local drag-selection behavior. On release, Pi sends the selected transcript text through OSC 52 so an outer terminal or multiplexer such as Herdr can forward it to the clipboard. Disabling capture delegates selection to the outer terminal, but Pi's mouse scrolling and click handling are unavailable.
 
 ### Shell
 
@@ -285,6 +291,7 @@ See [packages.md](packages.md) for package management details.
   "theme": "dark",
   "compaction": {
     "enabled": true,
+    "thresholdPercent": 85,
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   },

@@ -509,6 +509,115 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("compaction threshold", () => {
+		it("uses legacy reserve settings when thresholdPercent is unset or invalid", () => {
+			const legacyManager = SettingsManager.inMemory({ compaction: { reserveTokens: 12345 } });
+			expect(legacyManager.getCompactionSettings()).toEqual({
+				enabled: true,
+				overflowRecovery: true,
+				thresholdPercent: undefined,
+				reserveTokens: 12345,
+				keepRecentTokens: 20000,
+			});
+
+			for (const thresholdPercent of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+				const manager = SettingsManager.inMemory({ compaction: { thresholdPercent } });
+				expect(manager.getCompactionThresholdPercent()).toBeUndefined();
+			}
+		});
+
+		it.each([
+			{ globalEnabled: false, projectEnabled: true },
+			{ globalEnabled: true, projectEnabled: false },
+		])(
+			"migrates legacy global enabled=$globalEnabled/project enabled=$projectEnabled without changing effective behavior",
+			({ globalEnabled, projectEnabled }) => {
+				writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { enabled: globalEnabled } }));
+				writeFileSync(
+					join(projectDir, ".pi", "settings.json"),
+					JSON.stringify({ compaction: { enabled: projectEnabled } }),
+				);
+
+				const manager = SettingsManager.create(projectDir, agentDir);
+
+				expect(manager.getGlobalSettings().compaction).toEqual({
+					enabled: globalEnabled,
+					overflowRecovery: globalEnabled,
+				});
+				expect(manager.getProjectSettings().compaction).toEqual({
+					enabled: projectEnabled,
+					overflowRecovery: projectEnabled,
+				});
+				expect(manager.getCompactionSettings()).toMatchObject({
+					enabled: projectEnabled,
+					overflowRecovery: projectEnabled,
+				});
+			},
+		);
+
+		it("persists migrated legacy overflow behavior on an unrelated write", async () => {
+			const settingsPath = join(agentDir, "settings.json");
+			writeFileSync(settingsPath, JSON.stringify({ compaction: { enabled: false } }));
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getCompactionSettings()).toMatchObject({ enabled: false, overflowRecovery: false });
+
+			manager.setTheme("light");
+			await manager.flush();
+
+			const savedSettings = JSON.parse(readFileSync(settingsPath, "utf-8"));
+			expect(savedSettings.compaction).toEqual({ enabled: false, overflowRecovery: false });
+		});
+
+		it.each([false, true])(
+			"persists overflow recovery %s independently from proactive compaction across reloads",
+			async (overflowRecovery) => {
+				writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { overflowRecovery } }));
+				const manager = SettingsManager.create(projectDir, agentDir);
+
+				manager.setCompactionEnabled(false);
+				await manager.flush();
+				await manager.reload();
+
+				expect(manager.getCompactionSettings()).toMatchObject({ enabled: false, overflowRecovery });
+				const savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+				expect(savedSettings.compaction).toEqual({ overflowRecovery, enabled: false });
+			},
+		);
+
+		it("persists the effective layered overflow value before writing proactive compaction", async () => {
+			writeFileSync(
+				join(projectDir, ".pi", "settings.json"),
+				JSON.stringify({ compaction: { overflowRecovery: false } }),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			manager.setCompactionEnabled(false);
+			await manager.flush();
+			await manager.reload();
+
+			expect(manager.getCompactionSettings()).toMatchObject({ enabled: false, overflowRecovery: false });
+			const savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(savedSettings.compaction).toEqual({ overflowRecovery: false, enabled: false });
+		});
+
+		it("clamps and persists percentage selections and removes Default", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			manager.setCompactionThresholdPercent(100);
+			await manager.flush();
+			expect(manager.getCompactionThresholdPercent()).toBe(99);
+			let savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(savedSettings.compaction.thresholdPercent).toBe(99);
+
+			manager.setCompactionThresholdPercent(undefined);
+			await manager.flush();
+			expect(manager.getCompactionThresholdPercent()).toBeUndefined();
+			savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(savedSettings.compaction.thresholdPercent).toBeUndefined();
+		});
+	});
+
 	describe("fullscreen terminal settings", () => {
 		it("uses backward-compatible defaults", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);

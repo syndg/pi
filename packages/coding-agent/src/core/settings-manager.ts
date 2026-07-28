@@ -10,7 +10,11 @@ import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 
 export interface CompactionSettings {
-	enabled?: boolean; // default: true
+	/** Legacy name retained for proactive threshold compaction. Default: true. */
+	enabled?: boolean;
+	/** Recover explicit provider context overflows. Default: true and independent of enabled. */
+	overflowRecovery?: boolean;
+	thresholdPercent?: number; // optional; legacy reserve-based threshold when unset
 	reserveTokens?: number; // default: 16384
 	keepRecentTokens?: number; // default: 20000
 }
@@ -440,6 +444,19 @@ export class SettingsManager {
 			delete retrySettings.maxDelayMs;
 		}
 
+		// Before overflow recovery became an independent switch, enabled controlled
+		// all automatic maintenance. Preserve each persisted layer's behavior before
+		// global and project settings are merged.
+		if (
+			typeof settings.compaction === "object" &&
+			settings.compaction !== null &&
+			!Array.isArray(settings.compaction)
+		) {
+			const compaction = settings.compaction as Record<string, unknown>;
+			if (typeof compaction.enabled === "boolean" && !("overflowRecovery" in compaction)) {
+				compaction.overflowRecovery = compaction.enabled;
+			}
+		}
 		return settings as Settings;
 	}
 
@@ -762,15 +779,55 @@ export class SettingsManager {
 	}
 
 	getCompactionEnabled(): boolean {
-		return this.settings.compaction?.enabled ?? true;
+		const enabled = this.settings.compaction?.enabled;
+		return typeof enabled === "boolean" ? enabled : true;
 	}
 
 	setCompactionEnabled(enabled: boolean): void {
+		const overflowRecovery = this.getCompactionOverflowRecovery();
 		if (!this.globalSettings.compaction) {
 			this.globalSettings.compaction = {};
 		}
+		// Persist the independent value first so enabled=false cannot be reloaded as
+		// a legacy record that also disables overflow recovery.
+		this.globalSettings.compaction.overflowRecovery = overflowRecovery;
+		this.markModified("compaction", "overflowRecovery");
 		this.globalSettings.compaction.enabled = enabled;
 		this.markModified("compaction", "enabled");
+		this.save();
+	}
+
+	getCompactionOverflowRecovery(): boolean {
+		const enabled = this.settings.compaction?.overflowRecovery;
+		return typeof enabled === "boolean" ? enabled : true;
+	}
+
+	setCompactionOverflowRecovery(enabled: boolean): void {
+		if (!this.globalSettings.compaction) {
+			this.globalSettings.compaction = {};
+		}
+		this.globalSettings.compaction.overflowRecovery = enabled;
+		this.markModified("compaction", "overflowRecovery");
+		this.save();
+	}
+
+	getCompactionThresholdPercent(): number | undefined {
+		const thresholdPercent = this.settings.compaction?.thresholdPercent;
+		if (typeof thresholdPercent !== "number" || !Number.isFinite(thresholdPercent) || thresholdPercent <= 0) {
+			return undefined;
+		}
+		return Math.min(99, Math.max(1, thresholdPercent));
+	}
+
+	setCompactionThresholdPercent(thresholdPercent: number | undefined): void {
+		if (!this.globalSettings.compaction) {
+			this.globalSettings.compaction = {};
+		}
+		this.globalSettings.compaction.thresholdPercent =
+			typeof thresholdPercent === "number" && Number.isFinite(thresholdPercent) && thresholdPercent > 0
+				? Math.min(99, Math.max(1, thresholdPercent))
+				: undefined;
+		this.markModified("compaction", "thresholdPercent");
 		this.save();
 	}
 
@@ -782,9 +839,17 @@ export class SettingsManager {
 		return this.settings.compaction?.keepRecentTokens ?? 20000;
 	}
 
-	getCompactionSettings(): { enabled: boolean; reserveTokens: number; keepRecentTokens: number } {
+	getCompactionSettings(): {
+		enabled: boolean;
+		overflowRecovery: boolean;
+		thresholdPercent?: number;
+		reserveTokens: number;
+		keepRecentTokens: number;
+	} {
 		return {
 			enabled: this.getCompactionEnabled(),
+			overflowRecovery: this.getCompactionOverflowRecovery(),
+			thresholdPercent: this.getCompactionThresholdPercent(),
 			reserveTokens: this.getCompactionReserveTokens(),
 			keepRecentTokens: this.getCompactionKeepRecentTokens(),
 		};

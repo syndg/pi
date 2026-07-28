@@ -76,7 +76,7 @@ const tui = new TUI(new ProcessTerminal(), undefined, undefined, {
 });
 ```
 
-`FullscreenLayout.scroll()` controls line, page, top, and bottom navigation. With mouse tracking enabled, users can click the scrollbar track or drag its thumb. Use `styleJumpToBottom` to theme the detached viewport's clickable jump button. `TUI.setFullscreenMouseTracking()` can release or reacquire mouse tracking during an active fullscreen session.
+`FullscreenLayout.scroll()` controls line, page, top, and bottom navigation. Mouse tracking defaults to `true`; Pi owns transcript scrolling, scrollbar interaction, and viewport-local drag-selection. Completed selections are copied with a bounded, BEL-terminated OSC 52 request, allowing an outer terminal or multiplexer such as Herdr to transport the clipboard write. Set `mouseTracking: false` to delegate selection to the outer terminal instead. Use `styleJumpToBottom` to theme the detached viewport's clickable jump button. `TUI.setFullscreenMouseTracking()` can release or reacquire mouse tracking during an active fullscreen session.
 
 ## Core API
 

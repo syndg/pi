@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
@@ -18,6 +19,13 @@ const KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS = 150;
 const KITTY_KEYBOARD_PROTOCOL_QUERY = `\x1b[>${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u\x1b[?u\x1b[c`;
 const FULLSCREEN_MOUSE_ENABLE_SEQUENCE = "\x1b[?1002h\x1b[?1006h";
 const FULLSCREEN_MOUSE_DISABLE_SEQUENCE = "\x1b[?1006l\x1b[?1002l";
+const MAX_OSC52_CLIPBOARD_ENCODED_LENGTH = 100_000;
+
+export function createOsc52ClipboardSequence(text: string): string | undefined {
+	const encoded = Buffer.from(text, "utf8").toString("base64");
+	if (encoded.length > MAX_OSC52_CLIPBOARD_ENCODED_LENGTH) return undefined;
+	return `\x1b]52;c;${encoded}\x07`;
+}
 
 export type KeyboardProtocolNegotiationSequence =
 	| { type: "kitty-flags"; flags: number }

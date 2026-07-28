@@ -1,7 +1,7 @@
 import assert from "node:assert";
 import { afterEach, describe, it } from "node:test";
 import type { TerminalSessionOptions } from "../src/screen-mode.ts";
-import { ProcessTerminal } from "../src/terminal.ts";
+import { createOsc52ClipboardSequence, ProcessTerminal } from "../src/terminal.ts";
 
 type ProcessHarness = {
 	terminal: ProcessTerminal;
@@ -251,5 +251,11 @@ describe("ProcessTerminal session lifecycle", () => {
 		assert.equal(harness.writes.filter((write) => write === "\x1b[?1006l\x1b[?1002l").length, 1);
 		assert.equal(harness.writes.filter((write) => write === "\x1b[?1049l").length, 1);
 		assert.ok(harness.writes.indexOf("\x1b[?1006l\x1b[?1002l") < harness.writes.indexOf("\x1b[?1049l"));
+	});
+
+	it("creates bounded BEL-terminated OSC 52 clipboard writes", () => {
+		assert.equal(createOsc52ClipboardSequence("中"), "\x1b]52;c;5Lit\x07");
+		assert.ok(createOsc52ClipboardSequence("x".repeat(75_000)));
+		assert.equal(createOsc52ClipboardSequence("x".repeat(75_001)), undefined);
 	});
 });

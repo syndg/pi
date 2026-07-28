@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added an opt-in fullscreen screen mode with alternate-screen lifecycle management, bounded transcript scrolling, a fixed bottom dock, SGR mouse support, clickable and draggable scrollbars, and a themeable jump-to-bottom button while preserving native scrollback as the default.
+- Added an opt-in fullscreen screen mode with alternate-screen lifecycle management, bounded transcript scrolling, a fixed bottom dock, SGR mouse support, viewport-local selection with bounded OSC 52 copy-on-release, clickable and draggable scrollbars, and a themeable jump-to-bottom button while preserving native scrollback as the default.
 
 ### Fixed
 

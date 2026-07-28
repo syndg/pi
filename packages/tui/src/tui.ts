@@ -10,7 +10,7 @@ import type { FullscreenLayout } from "./components/fullscreen-layout.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
 import { parseSgrMouse } from "./mouse.ts";
 import type { ScreenMode } from "./screen-mode.ts";
-import type { Terminal } from "./terminal.ts";
+import { createOsc52ClipboardSequence, type Terminal } from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -19,7 +19,14 @@ import {
 	type TerminalColorScheme,
 } from "./terminal-colors.ts";
 import { deleteKittyImage, getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
-import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+import {
+	extractAnsiCode,
+	extractSegments,
+	normalizeTerminalOutput,
+	sliceByColumn,
+	sliceWithWidth,
+	visibleWidth,
+} from "./utils.ts";
 
 const KITTY_SEQUENCE_PREFIX = "\x1b_G";
 
@@ -292,6 +299,32 @@ export class Container implements Component {
 	}
 }
 
+interface FullscreenSelectionPoint {
+	readonly row: number;
+	readonly column: number;
+}
+
+interface FullscreenSelectionState {
+	readonly anchor: FullscreenSelectionPoint;
+	readonly focus: FullscreenSelectionPoint;
+	readonly moved: boolean;
+	readonly dragging: boolean;
+}
+
+interface FullscreenSelectionBounds {
+	readonly start: FullscreenSelectionPoint;
+	readonly end: FullscreenSelectionPoint;
+	readonly selectableHeight: number;
+	readonly reservedScrollbarColumn: number | undefined;
+}
+
+interface FullscreenSelectionColumns {
+	readonly before: string;
+	readonly startColumn: number;
+	readonly endColumn: number;
+	readonly lineWidth: number;
+}
+
 export type TUIOptions =
 	| { readonly screenMode?: "native-scrollback"; readonly layout?: never; readonly mouseTracking?: never }
 	| {
@@ -335,6 +368,8 @@ export class TUI extends Container {
 	private readonly fullscreenLayout: FullscreenLayout | undefined;
 	private fullscreenMouseTracking: boolean;
 	private fullscreenScrollbarDragOffset: number | undefined;
+	private fullscreenSelection: FullscreenSelectionState | undefined;
+	private fullscreenFrameLines: string[] = [];
 
 	// Overlay stack for modal components rendered on top of base content
 	private focusOrderCounter = 0;
@@ -356,8 +391,129 @@ export class TUI extends Container {
 	setFullscreenMouseTracking(enabled: boolean): void {
 		if (this.screenMode !== "fullscreen" || this.fullscreenMouseTracking === enabled) return;
 		this.terminal.setMouseTracking?.(enabled);
-		if (!enabled) this.fullscreenScrollbarDragOffset = undefined;
+		if (!enabled) {
+			this.fullscreenScrollbarDragOffset = undefined;
+			this.clearFullscreenSelection();
+		}
 		this.fullscreenMouseTracking = enabled;
+	}
+
+	clearFullscreenSelection(): void {
+		if (!this.fullscreenSelection) return;
+		this.fullscreenSelection = undefined;
+		this.requestRender();
+	}
+
+	private clampFullscreenSelectionPoint(row: number, column: number): FullscreenSelectionPoint | undefined {
+		const layout = this.fullscreenLayout;
+		if (!layout) return undefined;
+		const { viewportHeight } = layout.getGeometry();
+		const selectableHeight = viewportHeight - (layout.getViewportState().mode === "detached" ? 1 : 0);
+		if (selectableHeight <= 0 || this.terminal.columns <= 0) return undefined;
+		const resolvedRow = Math.max(0, Math.min(row, selectableHeight - 1));
+		const reservedScrollbarColumn = layout.getScrollbarReservedColumn();
+		const maxColumn =
+			reservedScrollbarColumn === undefined
+				? Math.max(0, this.terminal.columns - 1)
+				: Math.max(0, reservedScrollbarColumn - 1);
+		return { row: resolvedRow, column: Math.max(0, Math.min(column, maxColumn)) };
+	}
+
+	private getFullscreenSelectionBounds(): FullscreenSelectionBounds | undefined {
+		const selection = this.fullscreenSelection;
+		const layout = this.fullscreenLayout;
+		if (!selection?.moved || !layout) return undefined;
+		const { viewportHeight } = layout.getGeometry();
+		const selectableHeight = viewportHeight - (layout.getViewportState().mode === "detached" ? 1 : 0);
+		const anchorFirst =
+			selection.anchor.row < selection.focus.row ||
+			(selection.anchor.row === selection.focus.row && selection.anchor.column <= selection.focus.column);
+		return {
+			start: anchorFirst ? selection.anchor : selection.focus,
+			end: anchorFirst ? selection.focus : selection.anchor,
+			selectableHeight,
+			reservedScrollbarColumn: layout.getScrollbarReservedColumn(),
+		};
+	}
+
+	private getFullscreenSelectionColumns(
+		line: string,
+		row: number,
+		bounds: FullscreenSelectionBounds,
+	): FullscreenSelectionColumns | undefined {
+		if (row >= bounds.selectableHeight || row < bounds.start.row || row > bounds.end.row) return undefined;
+		const lineWidth = visibleWidth(line);
+		const selectableWidth =
+			bounds.reservedScrollbarColumn === undefined ? lineWidth : Math.min(lineWidth, bounds.reservedScrollbarColumn);
+		const requestedStart = Math.min(row === bounds.start.row ? bounds.start.column : 0, selectableWidth);
+		const requestedEnd = Math.min(row === bounds.end.row ? bounds.end.column + 1 : selectableWidth, selectableWidth);
+		const before = sliceByColumn(line, 0, requestedStart, true);
+		const startColumn = visibleWidth(before);
+		const endColumn = Math.min(selectableWidth, visibleWidth(sliceByColumn(line, 0, requestedEnd)));
+		if (endColumn <= startColumn) return undefined;
+		return { before, startColumn, endColumn, lineWidth };
+	}
+
+	private extractFullscreenSelectionText(): string | undefined {
+		const bounds = this.getFullscreenSelectionBounds();
+		if (!bounds) return undefined;
+		const selectedRows: string[] = [];
+		const lastRow = Math.min(bounds.end.row, this.fullscreenFrameLines.length - 1);
+		for (let row = bounds.start.row; row <= lastRow; row++) {
+			const line = this.fullscreenFrameLines[row] ?? "";
+			const columns = this.getFullscreenSelectionColumns(line, row, bounds);
+			if (!columns) {
+				selectedRows.push("");
+				continue;
+			}
+			const selected = normalizeTerminalOutput(
+				sliceByColumn(line, columns.startColumn, columns.endColumn - columns.startColumn, true),
+			);
+			let plainText = "";
+			let index = 0;
+			while (index < selected.length) {
+				const ansi = extractAnsiCode(selected, index);
+				if (ansi) {
+					index += ansi.length;
+					continue;
+				}
+				plainText += selected[index];
+				index++;
+			}
+			// Fullscreen rows contain blank layout cells; terminal selection formatters omit that padding.
+			selectedRows.push(plainText.trimEnd());
+		}
+		const text = selectedRows.join("\n");
+		return text.length > 0 ? text : undefined;
+	}
+
+	private applyFullscreenSelection(lines: string[]): string[] {
+		const bounds = this.getFullscreenSelectionBounds();
+		if (!bounds) return lines;
+		const invert = (text: string): string => {
+			let result = "\x1b[7m";
+			let index = 0;
+			while (index < text.length) {
+				const ansi = extractAnsiCode(text, index);
+				if (ansi) {
+					result += `${ansi.code}\x1b[7m`;
+					index += ansi.length;
+					continue;
+				}
+				result += text[index];
+				index++;
+			}
+			return `${result}\x1b[27m`;
+		};
+
+		return lines.map((line, row) => {
+			const columns = this.getFullscreenSelectionColumns(line, row, bounds);
+			if (!columns) return line;
+			const selected = sliceByColumn(line, columns.startColumn, columns.endColumn - columns.startColumn, true);
+			const after = sliceByColumn(line, columns.endColumn, columns.lineWidth - columns.endColumn, true);
+			if (visibleWidth(selected) === 0) return line;
+			return `${columns.before}${TUI.SEGMENT_RESET}${invert(selected)}${TUI.SEGMENT_RESET}${after}`;
+		});
 	}
 
 	get fullRedraws(): number {
@@ -665,7 +821,10 @@ export class TUI extends Container {
 		try {
 			this.terminal.start(
 				(data) => this.handleInput(data),
-				() => this.requestRender(),
+				() => {
+					this.fullscreenSelection = undefined;
+					this.requestRender();
+				},
 				{ screenMode: this.screenMode, mouseTracking: this.fullscreenMouseTracking },
 			);
 			this.terminal.hideCursor();
@@ -733,6 +892,8 @@ export class TUI extends Container {
 
 	stop(): void {
 		this.stopped = true;
+		this.fullscreenSelection = undefined;
+		this.fullscreenFrameLines = [];
 		if (this.renderTimer) {
 			clearTimeout(this.renderTimer);
 			this.renderTimer = undefined;
@@ -852,6 +1013,7 @@ export class TUI extends Container {
 					return;
 				}
 				if (mouse.type === "move" && this.fullscreenScrollbarDragOffset !== undefined) {
+					this.fullscreenSelection = undefined;
 					this.fullscreenLayout.scrollToScrollbar(mouse.row, this.fullscreenScrollbarDragOffset);
 					this.requestRender();
 					return;
@@ -864,6 +1026,7 @@ export class TUI extends Container {
 					mouse.column === scrollbar.column &&
 					mouse.row < scrollbar.trackHeight
 				) {
+					this.fullscreenSelection = undefined;
 					const hitsThumb =
 						mouse.row >= scrollbar.thumbStart && mouse.row < scrollbar.thumbStart + scrollbar.thumbHeight;
 					this.fullscreenScrollbarDragOffset = hitsThumb
@@ -874,6 +1037,7 @@ export class TUI extends Container {
 					return;
 				}
 				if (mouse.type === "wheel" && mouse.row < viewportHeight) {
+					this.fullscreenSelection = undefined;
 					const direction = mouse.button === "wheel-up" ? "up" : "down";
 					for (let lines = 0; lines < 3; lines++) {
 						this.fullscreenLayout.scroll({ type: "line", direction });
@@ -885,7 +1049,42 @@ export class TUI extends Container {
 					!this.hasOverlay() &&
 					this.fullscreenLayout.isJumpToBottomHit(mouse.row, mouse.column)
 				) {
+					this.fullscreenSelection = undefined;
 					this.fullscreenLayout.scroll({ type: "bottom" });
+					this.requestRender();
+				} else if (mouse.type === "press" && mouse.button === "left") {
+					const point = this.clampFullscreenSelectionPoint(mouse.row, mouse.column);
+					this.fullscreenSelection =
+						!this.hasOverlay() && point && point.row === mouse.row && point.column === mouse.column
+							? { anchor: point, focus: point, moved: false, dragging: true }
+							: undefined;
+					this.requestRender();
+				} else if (mouse.type === "move" && mouse.button === "left" && this.fullscreenSelection?.dragging) {
+					const point = this.clampFullscreenSelectionPoint(mouse.row, mouse.column);
+					if (point) {
+						const anchor = this.fullscreenSelection.anchor;
+						this.fullscreenSelection = {
+							anchor,
+							focus: point,
+							moved:
+								this.fullscreenSelection.moved || point.row !== anchor.row || point.column !== anchor.column,
+							dragging: true,
+						};
+						this.requestRender();
+					}
+				} else if (mouse.type === "release" && mouse.button === "left" && this.fullscreenSelection?.dragging) {
+					const point = this.clampFullscreenSelectionPoint(mouse.row, mouse.column);
+					const anchor = this.fullscreenSelection.anchor;
+					const moved =
+						this.fullscreenSelection.moved ||
+						(point !== undefined && (point.row !== anchor.row || point.column !== anchor.column));
+					this.fullscreenSelection =
+						moved && point ? { anchor, focus: point, moved: true, dragging: false } : undefined;
+					const selectedText = this.extractFullscreenSelectionText();
+					if (selectedText) {
+						const clipboardSequence = createOsc52ClipboardSequence(selectedText);
+						if (clipboardSequence) this.terminal.write(clipboardSequence);
+					}
 					this.requestRender();
 				}
 				return;
@@ -1363,9 +1562,16 @@ export class TUI extends Container {
 		let newLines = layout.renderFrame(width, height);
 
 		if (this.overlayStack.length > 0) {
+			this.fullscreenSelection = undefined;
 			newLines = this.compositeOverlays(newLines, width, height);
 		}
 		newLines = newLines.map((line) => (isImageLine(line) ? "[Image hidden in fullscreen]" : line));
+		const fullscreenFrameChanged =
+			this.fullscreenFrameLines.length !== newLines.length ||
+			newLines.some((line, row) => line !== this.fullscreenFrameLines[row]);
+		if (this.fullscreenSelection && fullscreenFrameChanged) this.fullscreenSelection = undefined;
+		this.fullscreenFrameLines = [...newLines];
+		newLines = this.applyFullscreenSelection(newLines);
 		const cursorPos = this.extractCursorPosition(newLines, height);
 		newLines = this.applyLineResets(newLines);
 

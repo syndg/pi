@@ -202,7 +202,8 @@ describe("InteractiveMode fullscreen layout", () => {
 		const handlers = new Map<string, () => void>();
 		const scroll = vi.fn();
 		const requestRender = vi.fn();
-		const scrollContext = { fullscreenLayout: { scroll }, ui: { requestRender } };
+		const clearFullscreenSelection = vi.fn();
+		const scrollContext = { fullscreenLayout: { scroll }, ui: { requestRender, clearFullscreenSelection } };
 		const context = {
 			defaultEditor: {
 				onAction: (action: string, handler: () => void) => handlers.set(action, handler),
@@ -229,6 +230,7 @@ describe("InteractiveMode fullscreen layout", () => {
 			[{ type: "bottom" }],
 		]);
 		expect(requestRender).toHaveBeenCalledTimes(6);
+		expect(clearFullscreenSelection).toHaveBeenCalledTimes(6);
 	});
 
 	it("reattaches a full session rebuild to the transcript tail", () => {
@@ -248,6 +250,7 @@ describe("InteractiveMode fullscreen layout", () => {
 		fullscreenLayout.renderFrame(20, 3);
 		fullscreenLayout.scroll({ type: "top" });
 		expect(fullscreenLayout.getViewportState().mode).toBe("detached");
+		const clearFullscreenSelection = vi.fn();
 		const context = {
 			fullscreenLayout,
 			loadedResourcesContainer: new Container(),
@@ -258,13 +261,15 @@ describe("InteractiveMode fullscreen layout", () => {
 			streamingMessage: {},
 			pendingTools: new Map([["tool", {}]]),
 			renderInitialMessages: vi.fn(),
-			followFullscreenTail: () => layoutPrototype.followFullscreenTail.call({ fullscreenLayout }),
+			followFullscreenTail: () =>
+				layoutPrototype.followFullscreenTail.call({ fullscreenLayout, ui: { clearFullscreenSelection } }),
 		};
 
 		layoutPrototype.renderCurrentSessionState.call(context);
 
 		expect(fullscreenLayout.getViewportState().mode).toBe("follow-tail");
 		expect(context.renderInitialMessages).toHaveBeenCalledTimes(1);
+		expect(clearFullscreenSelection).toHaveBeenCalledTimes(1);
 		expect(context.pendingTools.size).toBe(0);
 	});
 

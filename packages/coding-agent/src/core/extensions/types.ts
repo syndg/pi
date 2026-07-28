@@ -47,7 +47,12 @@ import type {
 import type { Static, TSchema } from "typebox";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { BashResult } from "../bash-executor.ts";
-import type { CompactionPreparation, CompactionResult } from "../compaction/index.ts";
+import type {
+	CompactionPreparation,
+	CompactionResult,
+	ContextUsageSource,
+	ResolvedCompactionThreshold,
+} from "../compaction/index.ts";
 import type { EventBus } from "../event-bus.ts";
 import type { ExecOptions, ExecResult } from "../exec.ts";
 import type { ReadonlyFooterDataProvider } from "../footer-data-provider.ts";
@@ -285,11 +290,15 @@ export interface ExtensionUIContext {
 // ============================================================================
 
 export interface ContextUsage {
-	/** Estimated context tokens, or null if unknown (e.g. right after compaction, before next LLM response). */
+	/** Current context tokens. Core sessions use a local estimate immediately after compaction. */
 	tokens: number | null;
 	contextWindow: number;
-	/** Context usage as percentage of context window, or null if tokens is unknown. */
+	/** Context usage as percentage of context window, or null when tokens is unknown. */
 	percent: number | null;
+	/** Proactive compaction limit. Optional for additive compatibility with existing implementations. */
+	compactionThreshold?: ResolvedCompactionThreshold;
+	/** Token-count provenance. Optional for additive compatibility with existing implementations. */
+	source?: ContextUsageSource;
 }
 
 export interface CompactOptions {
@@ -590,7 +599,7 @@ export interface SessionBeforeCompactEvent {
 	customInstructions?: string;
 	/** What triggered the compaction: manual /compact, the context threshold, or context overflow recovery */
 	reason: "manual" | "threshold" | "overflow";
-	/** True when the aborted turn is retried after this compaction (overflow recovery) */
+	/** Retry intent before the post-compaction context estimate can confirm viability. */
 	willRetry: boolean;
 	signal: AbortSignal;
 }
@@ -602,7 +611,7 @@ export interface SessionCompactEvent {
 	fromExtension: boolean;
 	/** What triggered the compaction: manual /compact, the context threshold, or context overflow recovery */
 	reason: "manual" | "threshold" | "overflow";
-	/** True when the aborted turn is retried after this compaction (overflow recovery) */
+	/** True only when the aborted turn will actually be retried after compaction. */
 	willRetry: boolean;
 }
 

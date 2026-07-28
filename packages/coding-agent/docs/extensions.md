@@ -457,7 +457,7 @@ pi.on("session_before_compact", async (event, ctx) => {
   const { preparation, branchEntries, customInstructions, reason, willRetry, signal } = event;
 
   // reason - "manual" (/compact), "threshold", or "overflow"
-  // willRetry - whether the aborted turn is retried after compaction (overflow recovery)
+  // willRetry - retry intent; post-compaction size may still veto the retry
 
   // Cancel:
   return { cancel: true };
@@ -477,9 +477,11 @@ pi.on("session_compact", async (event, ctx) => {
   // event.compactionEntry - the saved compaction
   // event.fromExtension - whether extension provided it
   // event.reason - "manual" (/compact), "threshold", or "overflow"
-  // event.willRetry - whether the aborted turn is retried after compaction (overflow recovery)
+  // event.willRetry - whether the aborted turn will actually be retried after compaction
 });
 ```
+
+Extension-provided compaction results are validated before persistence. Invalid summaries, retained boundaries, numeric usage, or non-JSON `details` produce an extension error and fall back to native compaction.
 
 #### session_before_tree / session_tree
 
@@ -1035,12 +1037,13 @@ pi.on("tool_call", (event, ctx) => {
 
 ### ctx.getContextUsage()
 
-Returns current context usage for the active model. Uses last assistant usage when available, then estimates tokens for trailing messages.
+Returns current context usage for the active model, including token provenance and the resolved proactive compaction limit. Provider usage is used when available; local estimates include messages, the effective system prompt, and active model-visible tool schemas.
 
 ```typescript
 const usage = ctx.getContextUsage();
-if (usage && usage.tokens > 100_000) {
-  // ...
+const thresholdTokens = usage?.compactionThreshold?.tokens;
+if (usage?.tokens != null && thresholdTokens !== undefined && usage.tokens > thresholdTokens) {
+  console.log(usage.source ?? "unknown"); // provider, provider-plus-local-estimate, or local-estimate
 }
 ```
 
