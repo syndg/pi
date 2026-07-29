@@ -1,6 +1,6 @@
 import type { Message } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import { serializeConversation } from "../src/core/compaction/utils.ts";
+import { serializeConversation, upsertFileOperations } from "../src/core/compaction/utils.ts";
 
 describe("serializeConversation", () => {
 	it("should truncate long tool results", () => {
@@ -75,5 +75,35 @@ describe("serializeConversation", () => {
 
 		expect(result).not.toContain("truncated");
 		expect(result).toContain(longText);
+	});
+});
+
+describe("upsertFileOperations", () => {
+	it("replaces prior file tags instead of duplicating them", () => {
+		const summary = `## Progress
+		Done.
+
+<read-files>
+old-read.ts
+</read-files>
+
+<modified-files>
+old-write.ts
+</modified-files>`;
+
+		const result = upsertFileOperations(summary, ["new-read.ts"], ["new-write.ts"]);
+
+		expect(result).toBe(`## Progress
+		Done.
+
+<read-files>
+new-read.ts
+</read-files>
+
+<modified-files>
+new-write.ts
+</modified-files>`);
+		expect(result.match(/<read-files>/g)).toHaveLength(1);
+		expect(result.match(/<modified-files>/g)).toHaveLength(1);
 	});
 });

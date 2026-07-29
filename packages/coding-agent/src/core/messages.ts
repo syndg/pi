@@ -8,7 +8,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
 
-export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
+export const COMPACTION_SUMMARY_PREFIX = `A previous model compacted the earlier conversation into the authoritative checkpoint below. Continue from it without redoing completed work. Tool and repository state described in the checkpoint may still be available; verify only when needed.
 
 <summary>
 `;

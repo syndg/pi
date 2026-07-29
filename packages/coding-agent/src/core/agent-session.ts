@@ -598,14 +598,20 @@ export class AgentSession {
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
 			const previousContext = previousSnapshot?.context ?? turn.context;
+			let nextContext = {
+				...previousContext,
+				systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
+				tools: this.agent.state.tools.slice(),
+			};
+
+			const compactedMessages = await this._compactBeforeNextProviderRequest(nextContext, signal);
+			if (compactedMessages) {
+				nextContext = { ...nextContext, messages: compactedMessages };
+			}
 
 			return {
 				...previousSnapshot,
-				context: {
-					...previousContext,
-					systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
-					tools: this.agent.state.tools.slice(),
-				},
+				context: nextContext,
 				model: this.agent.state.model,
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
@@ -2060,6 +2066,36 @@ export class AgentSession {
 	 */
 	abortBranchSummary(): void {
 		this._branchSummaryAbortController?.abort();
+	}
+
+	/** Compact an over-budget tool loop before its next provider request. */
+	private async _compactBeforeNextProviderRequest(
+		context: Pick<AgentState, "messages" | "systemPrompt" | "tools">,
+		signal?: AbortSignal,
+	): Promise<AgentMessage[] | undefined> {
+		if (signal?.aborted || !this.model) {
+			return undefined;
+		}
+
+		const settings = this.settingsManager.getCompactionSettings();
+		const usageEstimate = estimateContextTokens(context.messages);
+		const localEstimate = estimateAgentContextTokens(context);
+		const contextTokens =
+			usageEstimate.lastUsageIndex === null ? localEstimate : Math.max(usageEstimate.tokens, localEstimate);
+		if (!shouldCompact(contextTokens, this.model.contextWindow, settings)) {
+			return undefined;
+		}
+
+		const previousCompactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+		await this._runAutoCompaction("threshold", false);
+		const latestCompactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+		if (!latestCompactionId || latestCompactionId === previousCompactionId) {
+			return undefined;
+		}
+
+		// _runAutoCompaction rebuilds agent state from the durable branch. Return that
+		// exact array so the active loop and Agent state keep sharing subsequent messages.
+		return this.agent.state.messages;
 	}
 
 	/**

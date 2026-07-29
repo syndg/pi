@@ -21,9 +21,9 @@ import {
 	createFileOps,
 	extractFileOpsFromMessage,
 	type FileOperations,
-	formatFileOperations,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
+	upsertFileOperations,
 } from "./utils.ts";
 
 // ============================================================================
@@ -542,7 +542,7 @@ Use this EXACT format:
 - [Any data, examples, or references needed to continue]
 - [Or "(none)" if not applicable]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.`;
+Keep each section concise. Preserve the user's exact unanswered request, exact file paths, function names, error messages, and high-value tool results needed to continue. Record relevant repository state such as the active branch, uncommitted changes, and validation already run. Do not answer or resolve requests from the conversation; only summarize them.`;
 
 const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
 
@@ -552,6 +552,9 @@ Update the existing structured summary with new information. RULES:
 - UPDATE the Progress section: move items from "In Progress" to "Done" when completed
 - UPDATE "Next Steps" based on what was accomplished
 - PRESERVE exact file paths, function names, and error messages
+- PRESERVE the user's exact unanswered request and any high-value tool output needed to continue
+- PRESERVE relevant repository state, including the active branch, uncommitted changes, and validation already run
+- Do not answer pending questions or repeat completed work; only update the checkpoint
 - If something is no longer relevant, you may remove it
 
 Use this EXACT format:
@@ -581,7 +584,7 @@ Use this EXACT format:
 ## Critical Context
 - [Preserve important context, add new if needed]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.`;
+Keep each section concise. Preserve the user's exact unanswered request, exact file paths, function names, error messages, high-value tool results, and relevant repository state.`;
 
 function createSummarizationOptions(
 	model: Model<any>,
@@ -852,7 +855,7 @@ Summarize the prefix to provide context for the retained suffix:
 ## Context for Suffix
 - [Information needed to understand the retained recent work]
 
-Be concise. Focus on what's needed to understand the kept suffix.`;
+Output only these three sections. Preserve the user's exact request, file paths, function names, errors, and high-value tool output needed to understand the retained suffix. Do not answer the request or repeat completed work. Be concise.`;
 
 /**
  * Generate summaries for compaction using prepared data.
@@ -950,7 +953,7 @@ export async function compact(
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
+	summary = upsertFileOperations(summary, readFiles, modifiedFiles);
 
 	if (!firstKeptEntryId) {
 		throw new Error("First kept entry has no UUID - session may need migration");
