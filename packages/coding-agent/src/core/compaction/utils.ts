@@ -81,6 +81,12 @@ export function formatFileOperations(readFiles: string[], modifiedFiles: string[
 	return `\n\n${sections.join("\n\n")}`;
 }
 
+/** Replace any model-preserved file lists with one canonical set. */
+export function upsertFileOperations(summary: string, readFiles: string[], modifiedFiles: string[]): string {
+	const withoutPriorLists = summary.replace(/\n{0,2}<(read-files|modified-files)>\n[\s\S]*?\n<\/\1>/g, "").trimEnd();
+	return `${withoutPriorLists}${formatFileOperations(readFiles, modifiedFiles)}`;
+}
+
 // ============================================================================
 // Message Serialization
 // ============================================================================

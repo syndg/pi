@@ -19,6 +19,7 @@ import type {
 	AgentTool,
 	AgentToolCall,
 	AgentToolResult,
+	PrepareNextTurnContext,
 	StreamFn,
 } from "./types.ts";
 
@@ -163,6 +164,7 @@ async function runLoop(
 	let currentContext = initialContext;
 	let config = initialConfig;
 	let firstTurn = true;
+	let completedTurn: Pick<PrepareNextTurnContext, "message" | "toolResults"> | undefined;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -187,6 +189,30 @@ async function runLoop(
 					newMessages.push(message);
 				}
 				pendingMessages = [];
+			}
+
+			// Refresh runtime state only when another provider request is actually about
+			// to start. Pending steering/follow-up messages are already in the context.
+			if (completedTurn) {
+				const nextTurnSnapshot = await config.prepareNextTurn?.({
+					...completedTurn,
+					context: currentContext,
+					newMessages,
+				});
+				completedTurn = undefined;
+				if (nextTurnSnapshot) {
+					currentContext = nextTurnSnapshot.context ?? currentContext;
+					config = {
+						...config,
+						model: nextTurnSnapshot.model ?? config.model,
+						reasoning:
+							nextTurnSnapshot.thinkingLevel === undefined
+								? config.reasoning
+								: nextTurnSnapshot.thinkingLevel === "off"
+									? undefined
+									: nextTurnSnapshot.thinkingLevel,
+					};
+				}
 			}
 
 			// Stream assistant response
@@ -223,39 +249,19 @@ async function runLoop(
 
 			await emit({ type: "turn_end", message, toolResults });
 
-			const nextTurnContext = {
+			const completedTurnContext: PrepareNextTurnContext = {
 				message,
 				toolResults,
 				context: currentContext,
 				newMessages,
 			};
-			const nextTurnSnapshot = await config.prepareNextTurn?.(nextTurnContext);
-			if (nextTurnSnapshot) {
-				currentContext = nextTurnSnapshot.context ?? currentContext;
-				config = {
-					...config,
-					model: nextTurnSnapshot.model ?? config.model,
-					reasoning:
-						nextTurnSnapshot.thinkingLevel === undefined
-							? config.reasoning
-							: nextTurnSnapshot.thinkingLevel === "off"
-								? undefined
-								: nextTurnSnapshot.thinkingLevel,
-				};
-			}
 
-			if (
-				await config.shouldStopAfterTurn?.({
-					message,
-					toolResults,
-					context: currentContext,
-					newMessages,
-				})
-			) {
+			if (await config.shouldStopAfterTurn?.(completedTurnContext)) {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
 
+			completedTurn = { message, toolResults };
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
 		}
 

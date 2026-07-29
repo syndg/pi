@@ -34,6 +34,8 @@ contextTokens > contextWindow - reserveTokens
 
 By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response. Set `compaction.thresholdPercent` to trigger instead at a percentage of the model context window; a finite positive value takes precedence over `reserveTokens` for threshold checks and is clamped to 1-99. Unset or invalid values retain the legacy reserve-based behavior. This setting does not change overflow recovery: explicit provider overflow still attempts compaction independently of the proactive threshold.
 
+Pi checks the proactive boundary before a new prompt, after a settled run, and immediately before every provider request that follows a completed tool turn or queued steering/follow-up message. The in-run check uses the greater of provider-reported usage plus trailing messages and a local estimate of the complete model-visible context (messages, system prompt, and active tool schemas). If compaction succeeds during a tool loop, the loop switches to the rebuilt summary context before sending the next request; the append-only session history is unchanged.
+
 You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
 
 ### How It Works
