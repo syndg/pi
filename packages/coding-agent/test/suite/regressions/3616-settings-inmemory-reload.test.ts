@@ -33,10 +33,11 @@ describe("regression #3616: in-memory settings survive reload", () => {
 		expect(settingsManager.getDefaultThinkingLevel()).toBe("high");
 		expect(settingsManager.getImageAutoResize()).toBe(false);
 		expect(settingsManager.getCompactionEnabled()).toBe(false);
+		expect(settingsManager.getCompactionOverflowRecovery()).toBe(false);
 		expect(settingsManager.getGlobalSettings()).toEqual({
 			defaultThinkingLevel: "high",
 			images: { autoResize: false },
-			compaction: { enabled: false },
+			compaction: { enabled: false, overflowRecovery: false },
 		});
 	});
 
@@ -62,6 +63,7 @@ describe("regression #3616: in-memory settings survive reload", () => {
 		expect(settingsManager.getDefaultThinkingLevel()).toBe("high");
 		expect(settingsManager.getImageAutoResize()).toBe(false);
 		expect(settingsManager.getCompactionEnabled()).toBe(false);
+		expect(settingsManager.getCompactionOverflowRecovery()).toBe(false);
 	});
 
 	it("preserves initial settings after an unrelated setter, flush, and reload", async () => {
@@ -77,9 +79,10 @@ describe("regression #3616: in-memory settings survive reload", () => {
 		expect(settingsManager.getTheme()).toBe("dark");
 		expect(settingsManager.getImageAutoResize()).toBe(false);
 		expect(settingsManager.getCompactionEnabled()).toBe(false);
+		expect(settingsManager.getCompactionOverflowRecovery()).toBe(false);
 		expect(settingsManager.getGlobalSettings()).toEqual({
 			images: { autoResize: false },
-			compaction: { enabled: false },
+			compaction: { enabled: false, overflowRecovery: false },
 			theme: "dark",
 		});
 	});

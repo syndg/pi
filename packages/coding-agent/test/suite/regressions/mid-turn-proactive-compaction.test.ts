@@ -93,7 +93,7 @@ describe("mid-turn proactive compaction", () => {
 				aborted: false,
 			}),
 		);
-		expect(harness.session.messages.some((message) => getMessageText(message) === "done")).toBe(true);
+		expect(harness.session.messages.filter((message) => getMessageText(message) === "done")).toHaveLength(1);
 		expect(harness.faux.state.callCount).toBe(2);
 	});
 });
