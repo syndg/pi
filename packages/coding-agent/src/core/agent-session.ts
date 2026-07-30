@@ -2101,9 +2101,10 @@ export class AgentSession {
 			return undefined;
 		}
 
-		// _runAutoCompaction rebuilds agent state from the durable branch. Return that
-		// exact array so the active loop and Agent state keep sharing subsequent messages.
-		return this.agent.state.messages;
+		// _runAutoCompaction rebuilds Agent state from the durable branch. The active
+		// loop owns and mutates its context independently, while Agent reducers append
+		// emitted messages to state, so return a snapshot rather than aliasing the arrays.
+		return [...this.agent.state.messages];
 	}
 
 	/**
