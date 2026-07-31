@@ -44,6 +44,12 @@ export interface TerminalSettings {
 	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
 	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
 	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
+	/** @deprecated Use top-level uiMode. */
+	screenMode?: "native-scrollback" | "fullscreen";
+	/** Disable application-owned mouse handling in fullscreen mode. */
+	fullscreenMouse?: boolean;
+	/** @deprecated Use top-level fullscreenScrollbar; "never" maps to "hidden". */
+	fullscreenScrollbar?: "auto" | "always" | "never";
 }
 
 export interface ImageSettings {
@@ -1191,7 +1197,10 @@ export class SettingsManager {
 	}
 
 	getUiMode(): UiMode {
-		return this.settings.uiMode === "fullscreen" ? "fullscreen" : "regular";
+		if (this.settings.uiMode !== undefined) {
+			return this.settings.uiMode === "fullscreen" ? "fullscreen" : "regular";
+		}
+		return this.settings.terminal?.screenMode === "fullscreen" ? "fullscreen" : "regular";
 	}
 
 	setUiMode(mode: UiMode): void {
@@ -1202,7 +1211,24 @@ export class SettingsManager {
 
 	getFullscreenScrollbar(): ScrollViewScrollbar {
 		const mode = this.settings.fullscreenScrollbar;
-		return mode === "always" || mode === "hidden" ? mode : "auto";
+		if (mode === "always" || mode === "hidden") return mode;
+		if (mode === "auto") return "auto";
+		const legacyMode = this.settings.terminal?.fullscreenScrollbar;
+		if (legacyMode === "always") return "always";
+		if (legacyMode === "never") return "hidden";
+		return "auto";
+	}
+
+	getFullscreenMouse(): boolean {
+		const value = this.settings.terminal?.fullscreenMouse;
+		return typeof value === "boolean" ? value : true;
+	}
+
+	setFullscreenMouse(enabled: boolean): void {
+		this.globalSettings.terminal ??= {};
+		this.globalSettings.terminal.fullscreenMouse = enabled;
+		this.markModified("terminal", "fullscreenMouse");
+		this.save();
 	}
 
 	setFullscreenScrollbar(mode: ScrollViewScrollbar): void {

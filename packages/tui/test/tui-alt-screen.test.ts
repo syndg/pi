@@ -8,6 +8,7 @@ import { VStack } from "../src/components/v-stack.ts";
 import { TuiAltScreen } from "../src/TuiAltScreen.ts";
 import {
 	encodeKitty,
+	getCapabilities,
 	hyperlink,
 	registerKittyImageMetadata,
 	resetCapabilitiesCache,
@@ -33,6 +34,24 @@ class RecordingTerminal extends VirtualTerminal {
 	override stop(): void {
 		this.events.push({ type: "stop" });
 		super.stop();
+	}
+}
+
+class FailingCursorTerminal extends RecordingTerminal {
+	override hideCursor(): void {
+		throw new Error("hide cursor failed");
+	}
+}
+
+class FailingMouseDisableTerminal extends RecordingTerminal {
+	private failed = false;
+
+	override write(data: string): void {
+		if (!this.failed && data.includes("\x1b[?1006l")) {
+			this.failed = true;
+			throw new Error("mouse disable failed");
+		}
+		super.write(data);
 	}
 }
 
@@ -68,6 +87,42 @@ describe("TuiAltScreen", () => {
 			["line 6", "line 7", "line 8", "line 9"],
 		);
 
+		tui.stop();
+	});
+
+	it("shows a clickable jump-to-bottom control while detached", async () => {
+		const terminal = new RecordingTerminal(30, 4);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { jumpToBottom: { style: (text) => text } });
+		tui.addChild(new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		let viewport = terminal.getViewport();
+		let row = viewport.findIndex((line) => line.includes("Jump to bottom"));
+		assert.ok(row >= 0);
+		let column = viewport[row]!.indexOf("Jump to bottom");
+
+		tui.setMouseEnabled(false);
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().every((line) => !line.includes("Jump to bottom")));
+		terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}M`);
+		await terminal.waitForRender();
+		assert.strictEqual(tui.isFollowingOutput, false);
+
+		tui.setMouseEnabled(true);
+		await terminal.waitForRender();
+		viewport = terminal.getViewport();
+		row = viewport.findIndex((line) => line.includes("Jump to bottom"));
+		assert.ok(row >= 0);
+		column = viewport[row]!.indexOf("Jump to bottom");
+		terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}M`);
+		terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}m`);
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.isFollowingOutput, true);
+		assert.ok(terminal.getViewport().every((line) => !line.includes("Jump to bottom")));
 		tui.stop();
 	});
 
@@ -620,6 +675,57 @@ describe("TuiAltScreen", () => {
 		);
 
 		tui.stop();
+	});
+
+	it("restores the alternate screen when startup fails after terminal activation", () => {
+		const terminal = new FailingCursorTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+
+		assert.throws(() => tui.start(), /hide cursor failed/);
+		assert.ok(terminal.events.some((event) => event.type === "stop"));
+		assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes("\x1b[?1049l")));
+	});
+
+	it("retries mouse cleanup when the pre-stop write fails", async () => {
+		const terminal = new FailingMouseDisableTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		tui.addChild(new Text("content", 0, 0));
+		tui.start();
+		await terminal.waitForRender();
+
+		assert.throws(() => tui.stop(), /mouse disable failed/);
+		assert.ok(
+			terminal.events.some(
+				(event) =>
+					event.type === "write" && event.data.includes("\x1b[?1006l") && event.data.includes("\x1b[?1049l"),
+			),
+		);
+	});
+
+	it("leaves alternate-screen mode and restores image capabilities when final rendering fails", async () => {
+		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 3);
+			const tui = new TuiAltScreen(terminal);
+			let renderCalls = 0;
+			tui.addChild({
+				invalidate: () => {},
+				render: () => {
+					renderCalls++;
+					if (renderCalls > 1) throw new Error("final render failed");
+					return ["content"];
+				},
+			});
+			tui.start();
+			await terminal.waitForRender();
+			assert.strictEqual(getCapabilities().images, null);
+
+			assert.throws(() => tui.stop(), /final render failed/);
+			assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes("\x1b[?1049l")));
+			assert.strictEqual(getCapabilities().images, "iterm2");
+		} finally {
+			resetCapabilitiesCache();
+		}
 	});
 
 	it("restores keyboard state before leaving alt mode and prints the full document", async () => {

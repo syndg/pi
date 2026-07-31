@@ -418,6 +418,17 @@ describe("SettingsManager", () => {
 
 			expect(manager.getUiMode()).toBe("regular");
 		});
+
+		it("reads legacy fullscreen mode only when uiMode is unset", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ terminal: { screenMode: "fullscreen" } }));
+			expect(SettingsManager.create(projectDir, agentDir).getUiMode()).toBe("fullscreen");
+
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ uiMode: "regular", terminal: { screenMode: "fullscreen" } }),
+			);
+			expect(SettingsManager.create(projectDir, agentDir).getUiMode()).toBe("regular");
+		});
 	});
 
 	it("validates and persists the fullscreen scrollbar mode", async () => {
@@ -430,6 +441,28 @@ describe("SettingsManager", () => {
 
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ fullscreenScrollbar: "sometimes" }));
 		expect(SettingsManager.create(projectDir, agentDir).getFullscreenScrollbar()).toBe("auto");
+	});
+
+	it("reads legacy fullscreen mouse and scrollbar settings", () => {
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ terminal: { fullscreenMouse: false, fullscreenScrollbar: "never" } }),
+		);
+		const manager = SettingsManager.create(projectDir, agentDir);
+		expect(manager.getFullscreenMouse()).toBe(false);
+		expect(manager.getFullscreenScrollbar()).toBe("hidden");
+	});
+
+	it("validates and persists fullscreen mouse handling", async () => {
+		const manager = SettingsManager.create(projectDir, agentDir);
+		expect(manager.getFullscreenMouse()).toBe(true);
+
+		manager.setFullscreenMouse(false);
+		await manager.flush();
+		expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8")).terminal.fullscreenMouse).toBe(false);
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ terminal: { fullscreenMouse: 0 } }));
+		expect(SettingsManager.create(projectDir, agentDir).getFullscreenMouse()).toBe(true);
 	});
 
 	describe("outputPad", () => {

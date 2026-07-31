@@ -334,13 +334,18 @@ interface InteractiveTuiOptions {
 	showHardwareCursor: boolean;
 	logDirectory: string;
 	terminal?: Terminal;
+	fullscreenMouse?: boolean;
 }
 
 /** Composition root for selecting the interactive terminal renderer. */
 export function createInteractiveTui(options: InteractiveTuiOptions): TUI {
 	const terminal = options.terminal ?? new ProcessTerminal();
 	if (options.uiMode === "fullscreen") {
-		return new TuiAltScreen(terminal, options.showHardwareCursor, options.logDirectory, { openUrl: openBrowser });
+		return new TuiAltScreen(terminal, options.showHardwareCursor, options.logDirectory, {
+			openUrl: openBrowser,
+			mouse: options.fullscreenMouse,
+			jumpToBottom: { style: (text) => theme.bg("selectedBg", theme.fg("text", text)) },
+		});
 	}
 	return new TuiMainScreen(terminal, options.showHardwareCursor, options.logDirectory);
 }
@@ -489,6 +494,7 @@ export class InteractiveMode {
 			uiMode,
 			showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
 			logDirectory: getAgentDir(),
+			fullscreenMouse: this.settingsManager.getFullscreenMouse(),
 		});
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
@@ -1770,6 +1776,10 @@ export class InteractiveMode {
 		this.showStartupNoticesIfNeeded();
 	}
 
+	private applyFullscreenMouseSetting(): void {
+		if (this.ui instanceof TuiAltScreen) this.ui.setMouseEnabled(this.settingsManager.getFullscreenMouse());
+	}
+
 	private applyFullscreenScrollbarSetting(): void {
 		this.transcriptScrollView?.setScrollbar(this.settingsManager.getFullscreenScrollbar());
 	}
@@ -1777,6 +1787,7 @@ export class InteractiveMode {
 	private applyRuntimeSettings(): void {
 		configureHttpDispatcher(this.settingsManager.getHttpIdleTimeoutMs());
 		this.applyFullscreenScrollbarSetting();
+		this.applyFullscreenMouseSetting();
 		this.footer.setSession(this.session);
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		this.footerDataProvider.setCwd(this.sessionManager.getCwd());
@@ -4245,6 +4256,7 @@ export class InteractiveMode {
 					clearOnShrink: this.settingsManager.getClearOnShrink(),
 					showTerminalProgress: this.settingsManager.getShowTerminalProgress(),
 					uiMode: this.settingsManager.getUiMode(),
+					fullscreenMouse: this.settingsManager.getFullscreenMouse(),
 					fullscreenScrollbar: this.settingsManager.getFullscreenScrollbar(),
 					warnings: this.settingsManager.getWarnings(),
 				},
@@ -4395,6 +4407,10 @@ export class InteractiveMode {
 					onUiModeChange: (mode) => {
 						this.settingsManager.setUiMode(mode);
 						this.showStatus(`UI mode: ${mode} (restart required)`);
+					},
+					onFullscreenMouseChange: (enabled) => {
+						this.settingsManager.setFullscreenMouse(enabled);
+						this.applyFullscreenMouseSetting();
 					},
 					onFullscreenScrollbarChange: (mode) => {
 						this.settingsManager.setFullscreenScrollbar(mode);

@@ -217,11 +217,20 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	shouldStopAfterTurn?: (context: ShouldStopAfterTurnContext) => boolean | Promise<boolean>;
 
 	/**
-	 * Called immediately before a provider request that follows a completed turn.
-	 * Steering or follow-up messages for that request have already been added to the context.
-	 * Return replacement context/model/thinking state, or undefined to keep the current runtime state.
+	 * Called after `turn_end` and before the loop decides whether another provider request should start.
+	 * Return replacement context/model/thinking state to affect the next turn in this run.
+	 * Return undefined to keep using the current context/config.
 	 */
 	prepareNextTurn?: (
+		context: PrepareNextTurnContext,
+	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
+
+	/**
+	 * Called immediately before a provider request that follows a completed turn.
+	 * Steering or follow-up messages for that request are already in the context.
+	 * Return replacement context/model/thinking state, or undefined to keep the current runtime state.
+	 */
+	prepareNextProviderRequest?: (
 		context: PrepareNextTurnContext,
 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
 

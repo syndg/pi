@@ -186,6 +186,9 @@ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explic
 | `terminal.showImages` | boolean | `true` | Show images in terminal (if supported) |
 | `terminal.imageWidthCells` | number | `60` | Preferred inline image width in terminal cells |
 | `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when content shrinks (can cause flicker) |
+| `terminal.screenMode` | string | - | Legacy fullscreen mode setting, used only when top-level `uiMode` is unset (`"fullscreen"` maps to fullscreen; all other values map to regular) |
+| `terminal.fullscreenMouse` | boolean | `true` | Capture mouse input for fullscreen scrolling, links, scrollbars, jump controls, and application-owned selection. Can be changed live from `/settings` |
+| `terminal.fullscreenScrollbar` | string | - | Legacy scrollbar setting, used only when top-level `fullscreenScrollbar` is unset; `"never"` maps to `"hidden"` |
 | `images.autoResize` | boolean | `true` | Resize images to 2000x2000 max |
 | `images.blockImages` | boolean | `false` | Block all images from being sent to LLM |
 

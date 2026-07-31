@@ -99,6 +99,7 @@ export interface SettingsConfig {
 	clearOnShrink: boolean;
 	showTerminalProgress: boolean;
 	uiMode: UiMode;
+	fullscreenMouse: boolean;
 	fullscreenScrollbar: ScrollViewScrollbar;
 	warnings: WarningSettings;
 }
@@ -134,6 +135,7 @@ export interface SettingsCallbacks {
 	onClearOnShrinkChange: (enabled: boolean) => void;
 	onShowTerminalProgressChange: (enabled: boolean) => void;
 	onUiModeChange: (mode: UiMode) => void;
+	onFullscreenMouseChange: (enabled: boolean) => void;
 	onFullscreenScrollbarChange: (mode: ScrollViewScrollbar) => void;
 	onWarningsChange: (warnings: WarningSettings) => void;
 	onCancel: () => void;
@@ -658,6 +660,13 @@ export class SettingsSelectorComponent extends Container {
 				values: ["regular", "fullscreen"],
 			},
 			{
+				id: "fullscreen-mouse",
+				label: "Fullscreen mouse",
+				description: "Application-owned scrolling, clicks, selection, and jump controls in fullscreen mode",
+				currentValue: config.fullscreenMouse ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
 				id: "fullscreen-scrollbar",
 				label: "Fullscreen scrollbar",
 				description: "Scrollbar behavior in fullscreen mode; has no effect in regular mode",
@@ -883,6 +892,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "ui-mode":
 						callbacks.onUiModeChange(newValue as UiMode);
+						break;
+					case "fullscreen-mouse":
+						callbacks.onFullscreenMouseChange(newValue === "true");
 						break;
 					case "fullscreen-scrollbar":
 						callbacks.onFullscreenScrollbarChange(newValue as ScrollViewScrollbar);

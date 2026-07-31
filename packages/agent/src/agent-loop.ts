@@ -191,26 +191,26 @@ async function runLoop(
 				pendingMessages = [];
 			}
 
-			// Refresh runtime state only when another provider request is actually about
-			// to start. Pending steering/follow-up messages are already in the context.
+			// Prepare only when another provider request will start. Queued messages
+			// are already in the context.
 			if (completedTurn) {
-				const nextTurnSnapshot = await config.prepareNextTurn?.({
+				const nextRequestSnapshot = await config.prepareNextProviderRequest?.({
 					...completedTurn,
 					context: currentContext,
 					newMessages,
 				});
 				completedTurn = undefined;
-				if (nextTurnSnapshot) {
-					currentContext = nextTurnSnapshot.context ?? currentContext;
+				if (nextRequestSnapshot) {
+					currentContext = nextRequestSnapshot.context ?? currentContext;
 					config = {
 						...config,
-						model: nextTurnSnapshot.model ?? config.model,
+						model: nextRequestSnapshot.model ?? config.model,
 						reasoning:
-							nextTurnSnapshot.thinkingLevel === undefined
+							nextRequestSnapshot.thinkingLevel === undefined
 								? config.reasoning
-								: nextTurnSnapshot.thinkingLevel === "off"
+								: nextRequestSnapshot.thinkingLevel === "off"
 									? undefined
-									: nextTurnSnapshot.thinkingLevel,
+									: nextRequestSnapshot.thinkingLevel,
 					};
 				}
 			}
@@ -249,14 +249,35 @@ async function runLoop(
 
 			await emit({ type: "turn_end", message, toolResults });
 
-			const completedTurnContext: PrepareNextTurnContext = {
+			const nextTurnContext = {
 				message,
 				toolResults,
 				context: currentContext,
 				newMessages,
 			};
+			const nextTurnSnapshot = await config.prepareNextTurn?.(nextTurnContext);
+			if (nextTurnSnapshot) {
+				currentContext = nextTurnSnapshot.context ?? currentContext;
+				config = {
+					...config,
+					model: nextTurnSnapshot.model ?? config.model,
+					reasoning:
+						nextTurnSnapshot.thinkingLevel === undefined
+							? config.reasoning
+							: nextTurnSnapshot.thinkingLevel === "off"
+								? undefined
+								: nextTurnSnapshot.thinkingLevel,
+				};
+			}
 
-			if (await config.shouldStopAfterTurn?.(completedTurnContext)) {
+			if (
+				await config.shouldStopAfterTurn?.({
+					message,
+					toolResults,
+					context: currentContext,
+					newMessages,
+				})
+			) {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}

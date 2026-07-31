@@ -40,6 +40,19 @@ describe("createInteractiveTui", () => {
 		await altTerminal.waitForRender();
 		expect(altTerminal.writes.some((write) => write.includes("\x1b[?1049h"))).toBe(true);
 		altTui.stop();
+
+		const noMouseTerminal = new RecordingTerminal();
+		const noMouseTui = createInteractiveTui({
+			uiMode: "fullscreen",
+			showHardwareCursor: false,
+			logDirectory: "/tmp",
+			terminal: noMouseTerminal,
+			fullscreenMouse: false,
+		});
+		noMouseTui.start();
+		await noMouseTerminal.waitForRender();
+		expect(noMouseTerminal.writes.some((write) => write.includes("\x1b[?1003h"))).toBe(false);
+		noMouseTui.stop();
 	});
 });
 

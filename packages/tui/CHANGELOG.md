@@ -8,6 +8,7 @@
 - Fixed phantom alternate-screen text selection from unmatched mouse events when changing terminal pane focus.
 - Fixed spaces in searchable settings queries changing the selected value instead of filtering multi-word labels.
 - Fixed alternate-screen Kitty images crossing vertical layout clip boundaries and overlapping sticky regions while scrolling.
+- Fixed partial TUI startup and shutdown failures leaving terminal modes active by completing best-effort cleanup.
 
 ### Added
 
@@ -18,6 +19,7 @@
 - Added edge auto-scrolling for alternate-screen drag selection across off-screen scroll-view content.
 - Added proportional scrollbars with mouse dragging, Home/End document navigation, transient `auto` mode, and an `always` mode that reserves the rightmost column; scrollbar modes can be changed at runtime.
 - Added page scrolling and OSC 133 semantic prompt navigation to the alternate-screen viewport.
+- Added an optional clickable jump-to-bottom control for detached alternate-screen viewports.
 
 ## [0.83.0] - 2026-07-29
 

@@ -72,6 +72,14 @@ interface ScrollbarTarget {
 	geometry: ScrollbarGeometry;
 }
 
+interface JumpToBottomTarget {
+	row: number;
+	start: number;
+	width: number;
+	text: string;
+	scrollView: ScrollView;
+}
+
 export interface TuiAltScreenOptions {
 	/** Number of logical lines moved for each mouse-wheel event. */
 	wheelScrollLines?: number;
@@ -79,6 +87,8 @@ export interface TuiAltScreenOptions {
 	mouse?: boolean;
 	/** Open an OSC 8 hyperlink activated with a primary-button click. */
 	openUrl?: (url: string) => void;
+	/** Show a clickable control when the primary viewport is detached from output. */
+	jumpToBottom?: { style?: (text: string) => string };
 }
 
 /** Alternate-screen TUI with a scrollable, application-owned viewport. */
@@ -107,8 +117,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private pressedUrl?: string;
 	private selectionDragged = false;
 	private readonly wheelScrollLines: number;
-	private readonly mouseEnabled: boolean;
+	private mouseEnabled: boolean;
 	private readonly openUrl?: (url: string) => void;
+	private readonly jumpToBottomStyle?: (text: string) => string;
 
 	constructor(
 		terminal: Terminal,
@@ -128,6 +139,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.wheelScrollLines = Math.max(1, Math.floor(options.wheelScrollLines ?? 1));
 		this.mouseEnabled = options.mouse ?? true;
 		this.openUrl = options.openUrl;
+		this.jumpToBottomStyle = options.jumpToBottom
+			? (options.jumpToBottom.style ?? ((text) => `\x1b[7m${text}\x1b[27m`))
+			: undefined;
 		this.addInputListener((data) => this.handleViewportInput(data));
 	}
 
@@ -203,22 +217,37 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	protected override afterTerminalStop(): void {
 		if (!this.altScreenActive) return;
 		this.altScreenActive = false;
-		const width = Math.max(1, this.terminal.columns);
-		const documentLines = this.render(width).map((line) => line.replace(OSC133_ZONE_PREFIX, ""));
-		this.lastDocument = this.applyLineResets(documentLines.map((line) => line.replaceAll(CURSOR_MARKER, ""))).map(
-			(line) => (isImageLine(line) || visibleWidth(line) <= width ? line : sliceByColumn(line, 0, width, true)),
-		);
-		let buffer = `${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}${DISABLE_AUTOWRAP}`;
-		for (let row = 0; row < this.lastDocument.length; row++) {
-			if (row > 0) buffer += "\r\n";
-			buffer += `\r\x1b[2K${this.lastDocument[row] ?? ""}`;
+		let firstError: unknown;
+		try {
+			const width = Math.max(1, this.terminal.columns);
+			const documentLines = this.render(width).map((line) => line.replace(OSC133_ZONE_PREFIX, ""));
+			this.lastDocument = this.applyLineResets(documentLines.map((line) => line.replaceAll(CURSOR_MARKER, ""))).map(
+				(line) => (isImageLine(line) || visibleWidth(line) <= width ? line : sliceByColumn(line, 0, width, true)),
+			);
+			let buffer = `${BEGIN_SYNCHRONIZED_OUTPUT}${DISABLE_MOUSE}${EXIT_ALT_SCREEN}${DISABLE_AUTOWRAP}`;
+			for (let row = 0; row < this.lastDocument.length; row++) {
+				if (row > 0) buffer += "\r\n";
+				buffer += `\r\x1b[2K${this.lastDocument[row] ?? ""}`;
+			}
+			buffer += `\x1b[0m${ENABLE_AUTOWRAP}\r\n\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
+			this.terminal.write(buffer);
+		} catch (error) {
+			firstError = error;
+			try {
+				this.terminal.write(
+					`${DISABLE_MOUSE}${EXIT_ALT_SCREEN}${ENABLE_AUTOWRAP}\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`,
+				);
+			} catch {}
 		}
-		buffer += `\x1b[0m${ENABLE_AUTOWRAP}\r\n\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
-		this.terminal.write(buffer);
 		if (this.savedCapabilities) {
-			setCapabilities(this.savedCapabilities);
+			try {
+				setCapabilities(this.savedCapabilities);
+			} catch (error) {
+				firstError ??= error;
+			}
 			this.savedCapabilities = undefined;
 		}
+		if (firstError !== undefined) throw firstError;
 	}
 
 	private deleteKittyImages(): string {
@@ -245,6 +274,97 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	scrollToBottom(): void {
 		this.getPrimaryScrollView().scrollToEnd();
 		this.requestRender();
+	}
+
+	setMouseEnabled(enabled: boolean): void {
+		if (this.mouseEnabled === enabled) return;
+		this.mouseEnabled = enabled;
+		this.stopSelectionAutoScroll();
+		this.selectionPressActive = false;
+		this.stopScrollbarHover();
+		this.stopScrollbarDrag();
+		this.selectionAnchor = undefined;
+		this.selectionFocus = undefined;
+		this.pressedUrl = undefined;
+		if (this.altScreenActive) this.terminal.write(enabled ? ENABLE_MOUSE : DISABLE_MOUSE);
+		this.requestRender();
+	}
+
+	private getJumpToBottomTarget(layout: LayoutFrame): JumpToBottomTarget | undefined {
+		if (!this.mouseEnabled || !this.jumpToBottomStyle || this.hasOverlay()) return undefined;
+		const scrollView = layout.primaryScrollView ?? this.implicitScrollView;
+		if (scrollView.isFollowingEnd) return undefined;
+		const box = getScrollViewBox(layout, scrollView);
+		if (!box || box.rect.width <= 0 || box.rect.height <= 0 || box.clip.width <= 0 || box.clip.height <= 0) {
+			return undefined;
+		}
+		const visibleLeft = Math.max(0, box.rect.x, box.clip.x);
+		let visibleRight = Math.min(this.terminal.columns, box.rect.x + box.rect.width, box.clip.x + box.clip.width);
+		const scrollbar = getScrollbarGeometry(box);
+		if (scrollbar) visibleRight = Math.min(visibleRight, scrollbar.column);
+		const visibleTop = Math.max(0, box.rect.y, box.clip.y);
+		const visibleBottom = Math.min(this.terminal.rows, box.rect.y + box.rect.height, box.clip.y + box.clip.height);
+		const availableWidth = visibleRight - visibleLeft;
+		if (availableWidth <= 0 || visibleBottom <= visibleTop) return undefined;
+
+		const full = " Jump to bottom (click) ↓ ";
+		const medium = " Jump to bottom ↓ ";
+		const compact = "↓ bottom";
+		const text =
+			availableWidth >= visibleWidth(full)
+				? full
+				: availableWidth >= visibleWidth(medium)
+					? medium
+					: availableWidth >= visibleWidth(compact)
+						? compact
+						: "↓";
+		const width = visibleWidth(text);
+		return {
+			row: visibleBottom - 1,
+			start: visibleLeft + Math.max(0, Math.floor((availableWidth - width) / 2)),
+			width,
+			text,
+			scrollView,
+		};
+	}
+
+	private handleJumpToBottomMouseEvent(event: SgrMouseEvent): boolean {
+		if (event.release || (event.button & 32) !== 0 || (event.button & 3) !== 0 || !this.currentLayout) {
+			return false;
+		}
+		const target = this.getJumpToBottomTarget(this.currentLayout);
+		if (
+			!target ||
+			isImageLine(this.previousScreen[target.row] ?? "") ||
+			event.y !== target.row ||
+			event.x < target.start ||
+			event.x >= target.start + target.width
+		) {
+			return false;
+		}
+		this.stopSelectionAutoScroll();
+		this.selectionPressActive = false;
+		this.selectionAnchor = undefined;
+		this.selectionFocus = undefined;
+		this.pressedUrl = undefined;
+		this.selectionDragged = false;
+		target.scrollView.scrollToEnd();
+		this.requestRender();
+		return true;
+	}
+
+	private compositeJumpToBottom(screen: string[], layout: LayoutFrame, width: number): string[] {
+		const target = this.getJumpToBottomTarget(layout);
+		if (!target || !this.jumpToBottomStyle || isImageLine(screen[target.row] ?? "")) return screen;
+		const result = [...screen];
+		result[target.row] = compositeTuiLine(
+			result[target.row] ?? "",
+			this.jumpToBottomStyle(target.text),
+			target.start,
+			target.width,
+			width,
+		);
+		return result;
 	}
 
 	private scrollToPrompt(direction: -1 | 1): void {
@@ -291,7 +411,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		const mouseEvent = this.parseSgrMouseEvent(data);
 		if (mouseEvent) {
-			const handled = this.handleScrollbarMouseEvent(mouseEvent);
+			const handled = this.handleJumpToBottomMouseEvent(mouseEvent) || this.handleScrollbarMouseEvent(mouseEvent);
 			if (!this.scrollbarDrag) this.updateScrollbarHover(mouseEvent.x, mouseEvent.y);
 			if (!handled) this.handleSelectionMouseEvent(mouseEvent);
 			return { consume: true };
@@ -760,6 +880,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		screen = this.compositeOverlays(screen, width, height);
 		if (screen.length > height) screen = screen.slice(screen.length - height);
 		screen = this.applySelection(screen, nextLayout);
+		screen = this.compositeJumpToBottom(screen, nextLayout, width);
 		screen = this.compositeFlashes(screen, width, height);
 
 		const cursorPos = this.extractCursorPosition(screen, height);

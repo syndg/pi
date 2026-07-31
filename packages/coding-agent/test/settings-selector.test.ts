@@ -42,6 +42,7 @@ function createConfig(overrides: Partial<SettingsConfig> = {}): SettingsConfig {
 		defaultProjectTrust: "ask",
 		clearOnShrink: false,
 		uiMode: "regular",
+		fullscreenMouse: true,
 		fullscreenScrollbar: "auto",
 		showTerminalProgress: false,
 		warnings: {},
@@ -79,6 +80,7 @@ function createCallbacks(overrides: Partial<SettingsCallbacks> = {}): SettingsCa
 		onDefaultProjectTrustChange: () => {},
 		onClearOnShrinkChange: () => {},
 		onUiModeChange: () => {},
+		onFullscreenMouseChange: () => {},
 		onFullscreenScrollbarChange: () => {},
 		onShowTerminalProgressChange: () => {},
 		onWarningsChange: () => {},
@@ -159,5 +161,19 @@ describe("SettingsSelectorComponent", () => {
 		settingsList.handleInput("\r");
 
 		expect(onChange.mock.calls.flat()).toEqual(["always", "hidden", "auto"]);
+	});
+
+	it("cycles fullscreen mouse handling", () => {
+		const onChange = vi.fn();
+		const selector = new SettingsSelectorComponent(
+			createConfig({ fullscreenMouse: true }),
+			createCallbacks({ onFullscreenMouseChange: onChange }),
+		);
+
+		search(selector, "fullscreenmouse");
+		selector.getSettingsList().handleInput("\r");
+		selector.getSettingsList().handleInput("\r");
+
+		expect(onChange.mock.calls.flat()).toEqual([false, true]);
 	});
 });

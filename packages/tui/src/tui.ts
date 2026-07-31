@@ -675,18 +675,35 @@ export abstract class TuiBase extends Container implements TUI {
 
 	start(): void {
 		this.stopped = false;
-		this.beforeTerminalStart();
-		this.terminal.start(
-			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
-		);
-		this.afterTerminalStart();
-		this.terminal.hideCursor();
-		if (this.terminalColorSchemeNotificationsEnabled) {
-			this.terminal.write("\x1b[?2031h");
+		try {
+			this.beforeTerminalStart();
+			this.terminal.start(
+				(data) => this.handleTerminalInput(data),
+				() => this.requestRender(),
+			);
+			this.afterTerminalStart();
+			this.terminal.hideCursor();
+			if (this.terminalColorSchemeNotificationsEnabled) {
+				this.terminal.write("\x1b[?2031h");
+			}
+			this.queryCellSize();
+			this.requestRender();
+		} catch (error) {
+			this.stopped = true;
+			const attempt = (cleanup: () => void): void => {
+				try {
+					cleanup();
+				} catch {}
+			};
+			attempt(() => {
+				if (this.terminalColorSchemeNotificationsEnabled) this.terminal.write("\x1b[?2031l");
+			});
+			attempt(() => this.beforeTerminalStop());
+			attempt(() => this.terminal.showCursor());
+			attempt(() => this.terminal.stop());
+			attempt(() => this.afterTerminalStop());
+			throw error;
 		}
-		this.queryCellSize();
-		this.requestRender();
 	}
 
 	addInputListener(listener: TuiInputListener): () => void {
@@ -733,13 +750,22 @@ export abstract class TuiBase extends Container implements TUI {
 			clearTimeout(this.renderTimer);
 			this.renderTimer = undefined;
 		}
-		if (this.terminalColorSchemeNotificationsEnabled) {
-			this.terminal.write("\x1b[?2031l");
-		}
-		this.beforeTerminalStop();
-		this.terminal.showCursor();
-		this.terminal.stop();
-		this.afterTerminalStop();
+		let firstError: unknown;
+		const attempt = (cleanup: () => void): void => {
+			try {
+				cleanup();
+			} catch (error) {
+				firstError ??= error;
+			}
+		};
+		attempt(() => {
+			if (this.terminalColorSchemeNotificationsEnabled) this.terminal.write("\x1b[?2031l");
+		});
+		attempt(() => this.beforeTerminalStop());
+		attempt(() => this.terminal.showCursor());
+		attempt(() => this.terminal.stop());
+		attempt(() => this.afterTerminalStop());
+		if (firstError !== undefined) throw firstError;
 	}
 
 	requestRender(force = false): void {

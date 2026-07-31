@@ -10,10 +10,12 @@
 - Added a draggable transcript scrollbar to fullscreen mode with configurable `auto`, `always`, and `hidden` modes through `/settings`; `always` reserves the rightmost column.
 - Added page scrolling and marked-message navigation shortcuts to fullscreen mode.
 - Added an optional `scrollbarThumb` theme color for fullscreen scrollbar thumbs, falling back to `selectedBg`.
+- Added a clickable jump-to-bottom control when the fullscreen transcript is detached from live output.
 
 ### Fixed
 
 - Fixed Kitty image previews in fullscreen mode overlapping the sticky editor and footer dock while scrolling.
+- Preserved legacy `terminal.screenMode`, `terminal.fullscreenMouse`, and `terminal.fullscreenScrollbar` behavior when adopting the upstream fullscreen UI settings.
 - Fixed spaces in `/settings` searches toggling the highlighted setting while typing multi-word queries such as **UI mode** or **Quiet startup**.
 - Fixed custom editors not inheriting the default editor's autocomplete dropdown item limit ([#7333](https://github.com/earendil-works/pi/issues/7333)).
 - Fixed malformed resource arrays in package manifests crashing session startup ([#7187](https://github.com/earendil-works/pi/issues/7187)).
