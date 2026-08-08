@@ -231,8 +231,15 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
 
 	/**
+	 * Completed turn to reuse when a continuation retries a provider request.
+	 * When set, `prepareNextProviderRequest` runs before the continuation's first request.
+	 */
+	initialCompletedTurn?: Pick<PrepareNextTurnContext, "message" | "toolResults">;
+
+	/**
 	 * Called immediately before a provider request that follows a completed turn.
-	 * Steering or follow-up messages for that request are already in the context.
+	 * Steering or follow-up messages already queued for that request are present in the context.
+	 * Steering that arrives while this callback is running may be injected immediately afterward.
 	 * Return replacement context/model/thinking state, or undefined to keep the current runtime state.
 	 */
 	prepareNextProviderRequest?: (
@@ -251,6 +258,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Contract: must not throw or reject. Return [] when no steering messages are available.
 	 */
 	getSteeringMessages?: () => Promise<AgentMessage[]>;
+
+	/** Returns the live steering queue mode. Defaults to "one-at-a-time" when omitted. */
+	getSteeringMode?: () => QueueMode;
 
 	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.

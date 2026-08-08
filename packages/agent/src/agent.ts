@@ -367,7 +367,7 @@ export class Agent {
 	}
 
 	/** Continue from the current transcript. The last message must be a user or tool-result message. */
-	async continue(): Promise<void> {
+	async continue(completedTurn?: Pick<PrepareNextTurnContext, "message" | "toolResults">): Promise<void> {
 		if (this.activeRun) {
 			throw new Error("Agent is already processing. Wait for completion before continuing.");
 		}
@@ -393,7 +393,7 @@ export class Agent {
 			throw new Error("Cannot continue from message role: assistant");
 		}
 
-		await this.runContinuation();
+		await this.runContinuation(completedTurn);
 	}
 
 	private normalizePromptInput(
@@ -417,7 +417,9 @@ export class Agent {
 
 	private async runPromptMessages(
 		messages: AgentMessage[],
-		options: { skipInitialSteeringPoll?: boolean } = {},
+		options: {
+			skipInitialSteeringPoll?: boolean;
+		} = {},
 	): Promise<void> {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoop(
@@ -431,11 +433,13 @@ export class Agent {
 		});
 	}
 
-	private async runContinuation(): Promise<void> {
+	private async runContinuation(
+		initialCompletedTurn?: Pick<PrepareNextTurnContext, "message" | "toolResults">,
+	): Promise<void> {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoopContinue(
 				this.createContextSnapshot(),
-				this.createLoopConfig(),
+				this.createLoopConfig({ initialCompletedTurn }),
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
@@ -451,10 +455,16 @@ export class Agent {
 		};
 	}
 
-	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+	private createLoopConfig(
+		options: {
+			skipInitialSteeringPoll?: boolean;
+			initialCompletedTurn?: Pick<PrepareNextTurnContext, "message" | "toolResults">;
+		} = {},
+	): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		const shouldStopAfterTurn = this.shouldStopAfterTurn;
 		return {
+			initialCompletedTurn: options.initialCompletedTurn,
 			model: this._state.model,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
 			sessionId: this.sessionId,
@@ -491,6 +501,7 @@ export class Agent {
 				}
 				return this.steeringQueue.drain();
 			},
+			getSteeringMode: () => this.steeringMode,
 			getFollowUpMessages: async () => this.followUpQueue.drain(),
 		};
 	}

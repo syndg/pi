@@ -1114,6 +1114,90 @@ describe("agentLoop with AgentMessage", () => {
 		expect(secondRequestSystemPrompt).toBe("second prompt");
 	});
 
+	it("should inject steering queued while preparing the next provider request", async () => {
+		const toolSchema = Type.Object({});
+		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
+			name: "continue_once",
+			label: "Continue once",
+			description: "Force another provider request",
+			parameters: toolSchema,
+			async execute() {
+				return { content: [{ type: "text", text: "continue" }], details: {} };
+			},
+		};
+		let notifyPrepareStarted: (() => void) | undefined;
+		const prepareStarted = new Promise<void>((resolve) => {
+			notifyPrepareStarted = resolve;
+		});
+		let releasePrepare: (() => void) | undefined;
+		const prepareGate = new Promise<void>((resolve) => {
+			releasePrepare = resolve;
+		});
+		let lateSteeringQueued = false;
+		let lateSteeringDelivered = false;
+		let llmCalls = 0;
+		let secondRequestSawLateSteering = false;
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			getSteeringMode: () => "one-at-a-time",
+			getSteeringMessages: async () => {
+				if (lateSteeringQueued && !lateSteeringDelivered) {
+					lateSteeringDelivered = true;
+					return [createUserMessage("late steering")];
+				}
+				return [];
+			},
+			prepareNextProviderRequest: async () => {
+				notifyPrepareStarted?.();
+				await prepareGate;
+				return undefined;
+			},
+		};
+		const context: AgentContext = { systemPrompt: "", messages: [], tools: [tool] };
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, (_model, ctx) => {
+			llmCalls++;
+			if (llmCalls === 2) {
+				secondRequestSawLateSteering = ctx.messages.some(
+					(message) => message.role === "user" && message.content === "late steering",
+				);
+			}
+			const mockStream = new MockAssistantStream();
+			queueMicrotask(() => {
+				mockStream.push(
+					llmCalls === 1
+						? {
+								type: "done",
+								reason: "toolUse",
+								message: createAssistantMessage(
+									[{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+									"toolUse",
+								),
+							}
+						: {
+								type: "done",
+								reason: "stop",
+								message: createAssistantMessage([{ type: "text", text: "done" }]),
+							},
+				);
+			});
+			return mockStream;
+		});
+		const consumePromise = (async () => {
+			for await (const _event of stream) {
+				// consume
+			}
+		})();
+
+		await prepareStarted;
+		lateSteeringQueued = true;
+		releasePrepare?.();
+		await consumePromise;
+
+		expect(secondRequestSawLateSteering).toBe(true);
+		expect(llmCalls).toBe(2);
+	});
+
 	it("should run prepareNextTurn after terminal turn_end and before shouldStopAfterTurn", async () => {
 		const order: string[] = [];
 		let providerCalls = 0;

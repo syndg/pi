@@ -19,7 +19,6 @@ import type {
 	AgentTool,
 	AgentToolCall,
 	AgentToolResult,
-	PrepareNextTurnContext,
 	StreamFn,
 } from "./types.ts";
 
@@ -164,10 +163,10 @@ async function runLoop(
 	let currentContext = initialContext;
 	let config = initialConfig;
 	let firstTurn = true;
-	let completedTurn: Pick<PrepareNextTurnContext, "message" | "toolResults"> | undefined;
+	let completedTurn = config.initialCompletedTurn;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
-
+	let pendingMessagesAreSteering = pendingMessages.length > 0;
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
 		let hasMoreToolCalls = true;
@@ -180,19 +179,16 @@ async function runLoop(
 				firstTurn = false;
 			}
 
-			// Process pending messages (inject before next assistant response)
+			const steeringAlreadyInjected = pendingMessagesAreSteering && pendingMessages.length > 0;
 			if (pendingMessages.length > 0) {
-				for (const message of pendingMessages) {
-					await emit({ type: "message_start", message });
-					await emit({ type: "message_end", message });
-					currentContext.messages.push(message);
-					newMessages.push(message);
-				}
+				await injectPendingMessages(pendingMessages, currentContext, newMessages, emit);
 				pendingMessages = [];
+				pendingMessagesAreSteering = false;
 			}
 
 			// Prepare only when another provider request will start. Queued messages
 			// are already in the context.
+			let preparedProviderRequest = false;
 			if (completedTurn) {
 				const nextRequestSnapshot = await config.prepareNextProviderRequest?.({
 					...completedTurn,
@@ -212,6 +208,20 @@ async function runLoop(
 									? undefined
 									: nextRequestSnapshot.thinkingLevel,
 					};
+				}
+				preparedProviderRequest = true;
+			}
+
+			// Steering can arrive while request preparation (for example, compaction) is awaiting.
+			// Re-poll without violating one-at-a-time queue semantics.
+			if (
+				preparedProviderRequest &&
+				!signal?.aborted &&
+				(!steeringAlreadyInjected || config.getSteeringMode?.() === "all")
+			) {
+				const lateSteeringMessages = (await config.getSteeringMessages?.()) || [];
+				if (lateSteeringMessages.length > 0) {
+					await injectPendingMessages(lateSteeringMessages, currentContext, newMessages, emit);
 				}
 			}
 
@@ -284,6 +294,7 @@ async function runLoop(
 
 			completedTurn = { message, toolResults };
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			pendingMessagesAreSteering = pendingMessages.length > 0;
 		}
 
 		// Agent would stop here. Check for follow-up messages.
@@ -291,6 +302,7 @@ async function runLoop(
 		if (followUpMessages.length > 0) {
 			// Set as pending so inner loop processes them
 			pendingMessages = followUpMessages;
+			pendingMessagesAreSteering = false;
 			continue;
 		}
 
@@ -299,6 +311,20 @@ async function runLoop(
 	}
 
 	await emit({ type: "agent_end", messages: newMessages });
+}
+
+async function injectPendingMessages(
+	messages: AgentMessage[],
+	currentContext: AgentContext,
+	newMessages: AgentMessage[],
+	emit: AgentEventSink,
+): Promise<void> {
+	for (const message of messages) {
+		await emit({ type: "message_start", message });
+		await emit({ type: "message_end", message });
+		currentContext.messages.push(message);
+		newMessages.push(message);
+	}
 }
 
 /**

@@ -9,6 +9,10 @@ type SessionWithCompactionInternals = {
 		context: Pick<Agent["state"], "messages" | "systemPrompt" | "tools">,
 		signal?: AbortSignal,
 	) => Promise<unknown>;
+	_checkCompaction: (
+		assistantMessage: ReturnType<typeof fauxAssistantMessage>,
+		skipAbortedCheck?: boolean,
+	) => Promise<boolean>;
 	_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
 };
 
@@ -33,6 +37,10 @@ describe("mid-turn proactive compaction", () => {
 			}),
 		};
 		let secondRequestSawSummary = false;
+		let secondRequestSawLateSteering = false;
+		let secondRequestSawHookMarker = false;
+		let requestHookSawSummary = false;
+		let queueLateSteering: (() => Promise<void>) | undefined;
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 16_000, maxTokens: 100 }],
 			settings: {
@@ -44,20 +52,40 @@ describe("mid-turn proactive compaction", () => {
 			},
 			tools: [largeResultTool],
 			initialActiveToolNames: ["large_result"],
+			configureAgent: (agent) => {
+				agent.prepareNextProviderRequest = async ({ context }) => {
+					requestHookSawSummary = context.messages.some(
+						(message) => message.role === "compactionSummary" && message.summary === "mid-turn proactive summary",
+					);
+					return {
+						context: {
+							...context,
+							messages: [
+								...context.messages,
+								{ role: "user", content: "post-compaction hook marker", timestamp: Date.now() },
+							],
+						},
+					};
+				};
+			},
 			extensionFactories: [
 				(pi) => {
-					pi.on("session_before_compact", async (event) => ({
-						compaction: {
-							summary: "mid-turn proactive summary",
-							firstKeptEntryId: event.preparation.firstKeptEntryId,
-							tokensBefore: event.preparation.tokensBefore,
-							details: {},
-						},
-					}));
+					pi.on("session_before_compact", async (event) => {
+						await queueLateSteering?.();
+						return {
+							compaction: {
+								summary: "mid-turn proactive summary",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
 				},
 			],
 		});
 		harnesses.push(harness);
+		queueLateSteering = async () => await harness.session.steer("steering queued during compaction");
 		const oldUser = {
 			role: "user" as const,
 			content: [{ type: "text" as const, text: `old request ${"u".repeat(10_000)}` }],
@@ -88,6 +116,12 @@ describe("mid-turn proactive compaction", () => {
 				secondRequestSawSummary = context.messages.some((message) =>
 					getMessageText(message).includes("mid-turn proactive summary"),
 				);
+				secondRequestSawLateSteering = context.messages.some((message) =>
+					getMessageText(message).includes("steering queued during compaction"),
+				);
+				secondRequestSawHookMarker = context.messages.some((message) =>
+					getMessageText(message).includes("post-compaction hook marker"),
+				);
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -95,6 +129,9 @@ describe("mid-turn proactive compaction", () => {
 		await harness.session.prompt("start a long tool-driven task");
 
 		expect(secondRequestSawSummary).toBe(true);
+		expect(secondRequestSawLateSteering).toBe(true);
+		expect(requestHookSawSummary).toBe(true);
+		expect(secondRequestSawHookMarker).toBe(true);
 		expect(harness.eventsOfType("compaction_end")).toContainEqual(
 			expect.objectContaining({
 				reason: "threshold",
@@ -242,6 +279,12 @@ describe("mid-turn proactive compaction", () => {
 	it("preserves existing agent hooks when installing the request refresh", async () => {
 		let existingRequestHookCalls = 0;
 		let secondRequestSawMarker = false;
+		let secondRequestModelId = "";
+		let secondRequestReasoning: unknown;
+		let retryRequestSawMarker = false;
+		let retryRequestModelId = "";
+		let retryRequestReasoning: unknown;
+		let replacementModel: Agent["state"]["model"] | undefined;
 		const legacyPrepareNextTurn: NonNullable<Agent["prepareNextTurn"]> = async () => undefined;
 		const legacyPrepareNextTurnWithContext: NonNullable<Agent["prepareNextTurnWithContext"]> = async () => undefined;
 		const existingRequestHook: NonNullable<Agent["prepareNextProviderRequest"]> = async ({ context }) => {
@@ -254,6 +297,8 @@ describe("mid-turn proactive compaction", () => {
 						{ role: "user", content: "existing request hook marker", timestamp: Date.now() },
 					],
 				},
+				model: replacementModel,
+				thinkingLevel: "high",
 			};
 		};
 		const tool: AgentTool = {
@@ -266,7 +311,14 @@ describe("mid-turn proactive compaction", () => {
 		const harness = await createHarness({
 			tools: [tool],
 			initialActiveToolNames: [tool.name],
+			settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } },
 			configureAgent: (agent) => {
+				replacementModel = {
+					...agent.state.model,
+					id: "faux-request-hook",
+					name: "Faux request hook",
+					reasoning: true,
+				};
 				agent.prepareNextTurn = legacyPrepareNextTurn;
 				agent.prepareNextTurnWithContext = legacyPrepareNextTurnWithContext;
 				agent.prepareNextProviderRequest = existingRequestHook;
@@ -275,10 +327,20 @@ describe("mid-turn proactive compaction", () => {
 		harnesses.push(harness);
 		harness.setResponses([
 			fauxAssistantMessage(fauxToolCall(tool.name, {}), { stopReason: "toolUse" }),
-			(context) => {
+			(context, options, _state, model) => {
 				secondRequestSawMarker = context.messages.some((message) =>
 					getMessageText(message).includes("existing request hook marker"),
 				);
+				secondRequestModelId = model.id;
+				secondRequestReasoning = options?.reasoning;
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+			},
+			(context, options, _state, model) => {
+				retryRequestSawMarker = context.messages.some((message) =>
+					getMessageText(message).includes("existing request hook marker"),
+				);
+				retryRequestModelId = model.id;
+				retryRequestReasoning = options?.reasoning;
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -288,7 +350,62 @@ describe("mid-turn proactive compaction", () => {
 
 		await harness.session.prompt("start");
 
-		expect(existingRequestHookCalls).toBe(1);
+		expect(existingRequestHookCalls).toBe(2);
 		expect(secondRequestSawMarker).toBe(true);
+		expect(secondRequestModelId).toBe("faux-request-hook");
+		expect(secondRequestReasoning).toBe("high");
+		expect(retryRequestSawMarker).toBe(true);
+		expect(retryRequestModelId).toBe("faux-request-hook");
+		expect(retryRequestReasoning).toBe("high");
+
+		const sessionInternals = harness.session as unknown as SessionWithCompactionInternals;
+		const runAutoCompaction = vi.spyOn(sessionInternals, "_runAutoCompaction").mockResolvedValue(false);
+		const overflowFromHookModel = {
+			...fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+			api: replacementModel!.api,
+			provider: replacementModel!.provider,
+			model: replacementModel!.id,
+		};
+		await sessionInternals._checkCompaction(overflowFromHookModel, false);
+		expect(runAutoCompaction).toHaveBeenCalledWith("overflow", true, undefined, replacementModel);
+	});
+
+	it("refreshes dynamic context after a composed request hook returns no context", async () => {
+		let configuredAgent: Agent | undefined;
+		const tool: AgentTool = {
+			name: "continue_once",
+			label: "Continue once",
+			description: "Force a second provider request",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "continue" }], details: {} }),
+		};
+		const harness = await createHarness({
+			tools: [tool],
+			initialActiveToolNames: [tool.name],
+			configureAgent: (agent) => {
+				configuredAgent = agent;
+				agent.prepareNextProviderRequest = async () => {
+					configuredAgent!.state.tools = [];
+					configuredAgent!.state.systemPrompt = "updated by request hook";
+					return { thinkingLevel: "off" };
+				};
+			},
+		});
+		harnesses.push(harness);
+		let secondRequestToolCount = -1;
+		let secondRequestSystemPrompt = "";
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall(tool.name, {}), { stopReason: "toolUse" }),
+			(context) => {
+				secondRequestToolCount = context.tools?.length ?? 0;
+				secondRequestSystemPrompt = context.systemPrompt ?? "";
+				return fauxAssistantMessage("done");
+			},
+		]);
+
+		await harness.session.prompt("start");
+
+		expect(secondRequestToolCount).toBe(0);
+		expect(secondRequestSystemPrompt).toBe("updated by request hook");
 	});
 });

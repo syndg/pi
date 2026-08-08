@@ -21,6 +21,7 @@ import type {
 	AgentMessage,
 	AgentState,
 	AgentTool,
+	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
@@ -614,24 +615,36 @@ export class AgentSession {
 	private _installAgentNextTurnRefresh(): void {
 		const previousPrepareNextProviderRequest = this.agent.prepareNextProviderRequest;
 		this.agent.prepareNextProviderRequest = async (turn, signal) => {
-			const previousSnapshot = await previousPrepareNextProviderRequest?.(turn, signal);
-			const previousContext = previousSnapshot?.context ?? turn.context;
 			let nextContext = {
-				...previousContext,
+				...turn.context,
 				systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
 				tools: this.agent.state.tools.slice(),
 			};
 
 			const compactedMessages = await this._compactBeforeNextProviderRequest(nextContext, signal);
-			if (compactedMessages) {
-				nextContext = { ...nextContext, messages: compactedMessages };
-			}
+			nextContext = {
+				...nextContext,
+				...(compactedMessages ? { messages: compactedMessages } : {}),
+				systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
+				tools: this.agent.state.tools.slice(),
+			};
+
+			const previousSnapshot = await previousPrepareNextProviderRequest?.({ ...turn, context: nextContext }, signal);
+
+			const context = previousSnapshot?.context ?? {
+				...nextContext,
+				systemPrompt: this._systemPromptOverride ?? this.agent.state.systemPrompt,
+				tools: this.agent.state.tools.slice(),
+			};
+			const model = previousSnapshot?.model ?? this.agent.state.model;
+			this._lastProviderRequestModel = previousSnapshot?.model;
+			this._lastProviderRequestTurn = { message: turn.message, toolResults: turn.toolResults };
 
 			return {
 				...previousSnapshot,
-				context: nextContext,
-				model: this.agent.state.model,
-				thinkingLevel: this.agent.state.thinkingLevel,
+				context,
+				model,
+				thinkingLevel: previousSnapshot?.thinkingLevel ?? this.agent.state.thinkingLevel,
 			};
 		};
 	}
@@ -686,9 +699,20 @@ export class AgentSession {
 
 	// Track last assistant message for auto-compaction check
 	private _lastAssistantMessage: AssistantMessage | undefined = undefined;
+	/** Explicit model override used for the most recent provider request, if any. */
+	private _lastProviderRequestModel: Model<any> | undefined;
+	/** Completed turn whose next provider request used the composed request hook. */
+	private _lastProviderRequestTurn: Pick<PrepareNextTurnContext, "message" | "toolResults"> | undefined;
+	/** Whether the next continuation retries the provider request that used `_lastProviderRequestTurn`. */
+	private _reuseProviderRequestTurnOnContinuation = false;
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
+		if (event.type === "agent_start") {
+			this._lastProviderRequestModel = undefined;
+			this._lastProviderRequestTurn = undefined;
+		}
+
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
@@ -1146,7 +1170,11 @@ export class AgentSession {
 		try {
 			await this.agent.prompt(messages);
 			while (await this._handlePostAgentRun()) {
-				await this.agent.continue();
+				const completedTurn = this._reuseProviderRequestTurnOnContinuation
+					? this._lastProviderRequestTurn
+					: undefined;
+				this._reuseProviderRequestTurnOnContinuation = false;
+				await this.agent.continue(completedTurn);
 			}
 		} finally {
 			this._systemPromptOverride = undefined;
@@ -1156,6 +1184,7 @@ export class AgentSession {
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
+		this._reuseProviderRequestTurnOnContinuation = false;
 		const msg = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
@@ -1163,6 +1192,7 @@ export class AgentSession {
 		}
 
 		if (this._isRetryableError(msg) && (await this._prepareRetry(msg))) {
+			this._reuseProviderRequestTurnOnContinuation = true;
 			return true;
 		}
 
@@ -1282,6 +1312,11 @@ export class AgentSession {
 				}
 				throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
 			}
+
+			// A new user prompt uses the currently selected model. Do not apply a request-hook
+			// override from the previous run during this pre-prompt compaction check.
+			this._lastProviderRequestModel = undefined;
+			this._lastProviderRequestTurn = undefined;
 
 			// Check if we need to compact before sending (catches aborted responses).
 			// The user's new prompt is sent below, so do not call agent.continue() here.
@@ -2132,14 +2167,20 @@ export class AgentSession {
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
 
-		const contextWindow = this.model?.contextWindow ?? 0;
+		const requestModel = this._lastProviderRequestModel ?? this.model;
+		const contextWindow = requestModel?.contextWindow ?? 0;
+		const runAutoCompaction = (reason: "overflow" | "threshold", willRetry: boolean) =>
+			requestModel === this.model
+				? this._runAutoCompaction(reason, willRetry)
+				: this._runAutoCompaction(reason, willRetry, undefined, requestModel);
 
-		// Skip overflow check if the message came from a different model.
-		// This handles the case where user switched from a smaller-context model (e.g. opus)
-		// to a larger-context model (e.g. codex) - the overflow error from the old model
-		// shouldn't trigger compaction for the new model.
+		// Skip overflow checks if the message came from a different model.
+		// This handles the case where user switched models after the response; per-request
+		// hook overrides remain eligible because their effective model is tracked separately.
 		const sameModel =
-			this.model && assistantMessage.provider === this.model.provider && assistantMessage.model === this.model.id;
+			requestModel &&
+			assistantMessage.provider === requestModel.provider &&
+			assistantMessage.model === requestModel.id;
 
 		// Skip compaction checks if this assistant message is older than the latest
 		// compaction boundary. This prevents a stale pre-compaction usage/error
@@ -2156,7 +2197,7 @@ export class AgentSession {
 		// independent of the configured context size or any context-clamped provider request limit.
 		// A successful response over the configured window should compact but must not retry: the
 		// assistant answer already completed and agent.continue() cannot continue from an assistant.
-		const recoverableLength = sameModel && isRecoverableLength(assistantMessage, this.model?.maxTokens ?? 0);
+		const recoverableLength = sameModel && isRecoverableLength(assistantMessage, requestModel?.maxTokens ?? 0);
 		if (
 			settings.overflowRecovery &&
 			sameModel &&
@@ -2165,7 +2206,7 @@ export class AgentSession {
 			const willRetry = assistantMessage.stopReason !== "stop";
 
 			if (!willRetry) {
-				return await this._runAutoCompaction("overflow", false);
+				return await runAutoCompaction("overflow", false);
 			}
 
 			if (this._overflowRecoveryAttempted) {
@@ -2188,7 +2229,11 @@ export class AgentSession {
 			if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
 				this.agent.state.messages = messages.slice(0, -1);
 			}
-			return await this._runAutoCompaction("overflow", willRetry);
+			const shouldContinue = await runAutoCompaction("overflow", willRetry);
+			if (shouldContinue) {
+				this._reuseProviderRequestTurnOnContinuation = true;
+			}
+			return shouldContinue;
 		}
 
 		// Case 2: Threshold - context is getting large
@@ -2217,7 +2262,7 @@ export class AgentSession {
 			contextTokens = directContextTokens;
 		}
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
-			return await this._runAutoCompaction("threshold", false);
+			return await runAutoCompaction("threshold", false);
 		}
 		return false;
 	}
@@ -2229,17 +2274,18 @@ export class AgentSession {
 		reason: "overflow" | "threshold",
 		willRetry: boolean,
 		linkedSignal?: AbortSignal,
+		model: Model<any> | undefined = this.model,
 	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings();
 		let started = false;
 		let autoCompactionAbortController: AbortController | undefined;
 		let removeLinkedAbortListener: (() => void) | undefined;
 		try {
-			if (linkedSignal?.aborted || !this.model) {
+			if (linkedSignal?.aborted || !model) {
 				return false;
 			}
 
-			const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model);
+			const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(model);
 
 			const pathEntries = this.sessionManager.getBranch();
 
@@ -2349,7 +2395,7 @@ export class AgentSession {
 			const retryWouldOverflow =
 				reason === "overflow" &&
 				willRetry &&
-				estimatedContextTokensAfter > (this.model.contextWindow ?? Number.POSITIVE_INFINITY);
+				estimatedContextTokensAfter > (model.contextWindow ?? Number.POSITIVE_INFINITY);
 			const effectiveWillRetry = willRetry && !retryWouldOverflow;
 
 			// Get the saved compaction entry for the extension event
