@@ -12,7 +12,7 @@ import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dis
 export interface CompactionSettings {
 	/** Legacy name retained for proactive threshold compaction. Default: true. */
 	enabled?: boolean;
-	/** Recover explicit provider context overflows. Default: true and independent of enabled. */
+	/** Recover explicit provider overflows and context-limited length stops. Default: true and independent of enabled. */
 	overflowRecovery?: boolean;
 	thresholdPercent?: number; // optional; legacy reserve-based threshold when unset
 	reserveTokens?: number; // default: 16384

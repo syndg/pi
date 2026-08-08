@@ -23,7 +23,7 @@ describe("issue #7253: manual compaction during an active response", () => {
 		}
 	});
 
-	it("runs only the requested manual compaction when the previous turn crossed the threshold", async () => {
+	it("does not run another threshold compaction after the requested manual compaction", async () => {
 		let markSecondResponseStarted = () => {};
 		const secondResponseStarted = new Promise<void>((resolve) => {
 			markSecondResponseStarted = resolve;
@@ -68,8 +68,10 @@ describe("issue #7253: manual compaction during an active response", () => {
 		releaseSecondResponse();
 		await Promise.all([promptPromise, compactExpectation]);
 
-		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["manual"]);
-		expect(harness.eventsOfType("compaction_end").map((event) => event.reason)).toEqual(["manual"]);
-		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+		// Request-boundary compaction runs before the second provider request starts. The manual
+		// request made during that response must suppress any additional settled-turn compaction.
+		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["threshold", "manual"]);
+		expect(harness.eventsOfType("compaction_end").map((event) => event.reason)).toEqual(["threshold", "manual"]);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(2);
 	});
 });

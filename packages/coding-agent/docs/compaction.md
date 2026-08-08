@@ -32,7 +32,7 @@ Auto-compaction normally triggers when:
 contextTokens > contextWindow - reserveTokens
 ```
 
-By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response. Set `compaction.thresholdPercent` to trigger instead at a percentage of the model context window; a finite positive value takes precedence over `reserveTokens` for threshold checks and is clamped to 1-99. Unset or invalid values retain the legacy reserve-based behavior. This setting does not change overflow recovery: explicit provider overflow still attempts compaction independently of the proactive threshold.
+By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response. Set `compaction.thresholdPercent` to trigger instead at a percentage of the model context window; a finite positive value takes precedence over `reserveTokens` for threshold checks and is clamped to 1-99. Unset or invalid values retain the legacy reserve-based behavior. This setting does not change overflow recovery: explicit provider overflows and context-limited length stops still attempt compaction independently of the proactive threshold.
 
 Pi checks the proactive boundary before a new prompt, after a settled run, and immediately before every provider request that follows a completed tool turn or queued steering/follow-up message. The in-run check uses the greater of provider-reported usage plus trailing messages and a local estimate of the complete model-visible context (messages, system prompt, and active tool schemas). If compaction succeeds during a tool loop, the loop switches to the rebuilt summary context before sending the next request; the append-only session history is unchanged.
 
@@ -401,9 +401,9 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `enabled` | `true` | Enable proactive threshold compaction (legacy setting name) |
-| `overflowRecovery` | `true` | Recover explicit provider overflows independently of `enabled` |
+| `overflowRecovery` | `true` | Recover explicit provider overflows and context-limited length stops independently of `enabled` |
 | `thresholdPercent` | unset | Context-window usage percentage that triggers proactive compaction; valid values take precedence over `reserveTokens` |
 | `reserveTokens` | `16384` | Tokens to reserve for LLM response and summary output |
 | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
 
-Set `enabled` to `false` to disable proactive threshold compaction. Overflow recovery still defaults to enabled unless `overflowRecovery` is explicitly `false`, and manual `/compact` remains independent. For backward compatibility, each global or project legacy layer with a boolean `enabled` and no `overflowRecovery` is normalized to the same boolean overflow value before the layers are merged. New proactive-compaction writes explicitly preserve the current independent overflow-recovery value. `/settings` offers threshold choices Default, 10%, 20%, 30%, 40%, 50%, 60%, 70%, 75%, 80%, 85%, 90%, and 95%. Default removes `thresholdPercent`; positive values are clamped to 1-99.
+Set `enabled` to `false` to disable proactive threshold compaction. Recovery for explicit provider overflows and context-limited length stops still defaults to enabled unless `overflowRecovery` is explicitly `false`, and manual `/compact` remains independent. For backward compatibility, each global or project legacy layer with a boolean `enabled` and no `overflowRecovery` is normalized to the same boolean overflow value before the layers are merged. New proactive-compaction writes explicitly preserve the current independent overflow-recovery value. `/settings` offers threshold choices Default, 10%, 20%, 30%, 40%, 50%, 60%, 70%, 75%, 80%, 85%, 90%, and 95%. Default removes `thresholdPercent`; positive values are clamped to 1-99.

@@ -525,7 +525,7 @@ export class SettingsSelectorComponent extends Container {
 			{
 				id: "overflow-recovery",
 				label: "Overflow recovery",
-				description: "Compact once and retry explicit provider context overflows",
+				description: "Compact once and retry provider overflows or context-limited length stops",
 				currentValue: config.overflowRecovery ? "true" : "false",
 				values: ["true", "false"],
 			},

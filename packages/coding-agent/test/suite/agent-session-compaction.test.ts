@@ -352,7 +352,7 @@ describe("AgentSession compaction characterization", () => {
 
 	it("compacts and resumes after a length stop below the desired output limit", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 10_000, maxTokens: 100 }],
 			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
@@ -369,7 +369,7 @@ describe("AgentSession compaction characterization", () => {
 		});
 		harnesses.push(harness);
 		harness.setResponses([
-			fauxAssistantMessage("partial response", { stopReason: "length" }),
+			() => fauxAssistantMessage("partial response", { stopReason: "length", timestamp: Date.now() + 10_000 }),
 			fauxAssistantMessage("completed response"),
 		]);
 
@@ -557,6 +557,20 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
 	});
 
+	it("does not recover context-limited length stops when overflow recovery is disabled", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 10_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: false, overflowRecovery: false } },
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("partial", { stopReason: "length" })]);
+
+		await expect(harness.session.prompt("hello")).resolves.toBeUndefined();
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+	});
+
 	it("vetoes an oversized overflow retry before public events and preserves queued messages", async () => {
 		const compactWillRetry: boolean[] = [];
 		const harness = await createHarness({
@@ -603,6 +617,48 @@ describe("AgentSession compaction characterization", () => {
 				"Context overflow recovery compacted once, but the retained context still exceeds the model context window; not retrying.",
 		});
 		expect(harness.session.agent.hasQueuedMessages()).toBe(true);
+	});
+
+	it("does not veto an overflow retry for retained bash output excluded from provider context", async () => {
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
+			initialActiveToolNames: [],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "short summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.session.recordBashResult(
+			"generate noisy output",
+			{
+				output: "x".repeat(160_000),
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+			},
+			{ excludeFromContext: true },
+		);
+		const sessionInternals = harness.session as unknown as SessionWithCompactionInternals;
+
+		await expect(sessionInternals._runAutoCompaction("overflow", true)).resolves.toBe(true);
+
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "overflow",
+			willRetry: true,
+			errorMessage: undefined,
+		});
+		expect(harness.session.getContextUsage()?.tokens ?? Number.POSITIVE_INFINITY).toBeLessThan(20_000);
 	});
 
 	it.each(["system prompt", "tool schema"] as const)(

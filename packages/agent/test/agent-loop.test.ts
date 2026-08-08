@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
-import { agentLoop, agentLoopContinue } from "../src/agent-loop.ts";
+import { agentLoop, agentLoopContinue, runAgentLoop } from "../src/agent-loop.ts";
 import { setDefaultStreamFn } from "../src/index.ts";
 import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "../src/types.ts";
 
@@ -1028,7 +1028,7 @@ describe("agentLoop with AgentMessage", () => {
 		expect(parallelObserved).toBe(true);
 	});
 
-	it("should use prepareNextTurn snapshot before continuing", async () => {
+	it("should prepare a subsequent provider request after queued messages are injected", async () => {
 		const toolSchema = Type.Object({ value: Type.String() });
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {
 			name: "echo",
@@ -1047,13 +1047,26 @@ describe("agentLoop with AgentMessage", () => {
 			messages: [],
 			tools: [tool],
 		};
-		let convertedSecondTurnSystemPrompt = "";
+		let secondRequestSystemPrompt = "";
 		let prepareCalls = 0;
+		let prepareSawSteering = false;
+		let steeringDelivered = false;
+		let llmCalls = 0;
 		const config: AgentLoopConfig = {
 			model: createModel(),
 			convertToLlm: identityConverter,
-			prepareNextTurn: async ({ context: currentContext }) => {
+			getSteeringMessages: async () => {
+				if (llmCalls === 1 && !steeringDelivered) {
+					steeringDelivered = true;
+					return [createUserMessage("steer")];
+				}
+				return [];
+			},
+			prepareNextProviderRequest: async ({ context: currentContext }) => {
 				prepareCalls++;
+				prepareSawSteering = currentContext.messages.some(
+					(message) => message.role === "user" && message.content === "steer",
+				);
 				return {
 					context: {
 						systemPrompt: "second prompt",
@@ -1064,11 +1077,10 @@ describe("agentLoop with AgentMessage", () => {
 			},
 		};
 
-		let llmCalls = 0;
 		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, (_model, ctx) => {
 			llmCalls++;
 			if (llmCalls === 2) {
-				convertedSecondTurnSystemPrompt = ctx.systemPrompt ?? "";
+				secondRequestSystemPrompt = ctx.systemPrompt ?? "";
 			}
 			const mockStream = new MockAssistantStream();
 			queueMicrotask(() => {
@@ -1097,8 +1109,59 @@ describe("agentLoop with AgentMessage", () => {
 		}
 
 		expect(llmCalls).toBe(2);
-		expect(convertedSecondTurnSystemPrompt).toBe("second prompt");
 		expect(prepareCalls).toBe(1);
+		expect(prepareSawSteering).toBe(true);
+		expect(secondRequestSystemPrompt).toBe("second prompt");
+	});
+
+	it("should run prepareNextTurn after terminal turn_end and before shouldStopAfterTurn", async () => {
+		const order: string[] = [];
+		let providerCalls = 0;
+		let requestPrepareCalls = 0;
+		const context: AgentContext = { systemPrompt: "initial", messages: [], tools: [] };
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			prepareNextTurn: async ({ context: currentContext }) => {
+				order.push("prepareNextTurn");
+				return { context: { ...currentContext, systemPrompt: "prepared" } };
+			},
+			prepareNextProviderRequest: async () => {
+				requestPrepareCalls++;
+				return undefined;
+			},
+			shouldStopAfterTurn: async ({ context: currentContext }) => {
+				order.push("shouldStopAfterTurn");
+				expect(currentContext.systemPrompt).toBe("prepared");
+				return true;
+			},
+		};
+
+		await runAgentLoop(
+			[createUserMessage("final turn")],
+			context,
+			config,
+			(event) => {
+				if (event.type === "turn_end") order.push("turn_end");
+			},
+			undefined,
+			() => {
+				providerCalls++;
+				const stream = new MockAssistantStream();
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				});
+				return stream;
+			},
+		);
+
+		expect(providerCalls).toBe(1);
+		expect(requestPrepareCalls).toBe(0);
+		expect(order).toEqual(["turn_end", "prepareNextTurn", "shouldStopAfterTurn"]);
 	});
 
 	it("should stop after the current turn when shouldStopAfterTurn returns true", async () => {

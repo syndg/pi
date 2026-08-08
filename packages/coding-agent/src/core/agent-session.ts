@@ -21,7 +21,6 @@ import type {
 	AgentMessage,
 	AgentState,
 	AgentTool,
-	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
@@ -289,10 +288,18 @@ interface ToolDefinitionEntry {
 	sourceInfo: SourceInfo;
 }
 
+function isProviderVisibleMessage(message: AgentMessage): boolean {
+	return message.role !== "bashExecution" || !message.excludeFromContext;
+}
+
+function getProviderVisibleMessages(messages: AgentMessage[]): AgentMessage[] {
+	return messages.filter(isProviderVisibleMessage);
+}
+
 function estimateMessagesTokens(messages: AgentMessage[]): number {
 	let tokens = 0;
 	for (const message of messages) {
-		tokens += estimateTokens(message);
+		if (isProviderVisibleMessage(message)) tokens += estimateTokens(message);
 	}
 	return tokens;
 }
@@ -605,13 +612,9 @@ export class AgentSession {
 	}
 
 	private _installAgentNextTurnRefresh(): void {
-		const previousPrepareNextTurnWithContext =
-			this.agent.prepareNextTurnWithContext ??
-			(this.agent.prepareNextTurn
-				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
-				: undefined);
-		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
+		const previousPrepareNextProviderRequest = this.agent.prepareNextProviderRequest;
+		this.agent.prepareNextProviderRequest = async (turn, signal) => {
+			const previousSnapshot = await previousPrepareNextProviderRequest?.(turn, signal);
 			const previousContext = previousSnapshot?.context ?? turn.context;
 			let nextContext = {
 				...previousContext,
@@ -2081,12 +2084,15 @@ export class AgentSession {
 		context: Pick<AgentState, "messages" | "systemPrompt" | "tools">,
 		signal?: AbortSignal,
 	): Promise<AgentMessage[] | undefined> {
-		if (signal?.aborted || !this.model) {
+		// Preserve normal provider-loop cancellation when the request was already aborted;
+		// only reject here if the signal aborts while compaction is in flight.
+		if (signal?.aborted) return undefined;
+		if (!this.model) {
 			return undefined;
 		}
 
 		const settings = this.settingsManager.getCompactionSettings();
-		const usageEstimate = estimateContextTokens(context.messages);
+		const usageEstimate = estimateContextTokens(getProviderVisibleMessages(context.messages));
 		const localEstimate = estimateAgentContextTokens(context);
 		const contextTokens =
 			usageEstimate.lastUsageIndex === null ? localEstimate : Math.max(usageEstimate.tokens, localEstimate);
@@ -2095,7 +2101,8 @@ export class AgentSession {
 		}
 
 		const previousCompactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
-		await this._runAutoCompaction("threshold", false);
+		await this._runAutoCompaction("threshold", false, signal);
+		signal?.throwIfAborted();
 		const latestCompactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
 		if (!latestCompactionId || latestCompactionId === previousCompactionId) {
 			return undefined;
@@ -2191,7 +2198,7 @@ export class AgentSession {
 		let contextTokens: number;
 		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
 		if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
-			const messages = this.agent.state.messages;
+			const messages = getProviderVisibleMessages(this.agent.state.messages);
 			const estimate = estimateContextTokens(messages);
 			if (estimate.lastUsageIndex === null) return false; // No usage data at all
 			// Verify the usage source is post-compaction. Kept pre-compaction messages
@@ -2218,12 +2225,17 @@ export class AgentSession {
 	/**
 	 * Internal: Run auto-compaction with events.
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "overflow" | "threshold",
+		willRetry: boolean,
+		linkedSignal?: AbortSignal,
+	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings();
 		let started = false;
-
+		let autoCompactionAbortController: AbortController | undefined;
+		let removeLinkedAbortListener: (() => void) | undefined;
 		try {
-			if (!this.model) {
+			if (linkedSignal?.aborted || !this.model) {
 				return false;
 			}
 
@@ -2236,8 +2248,19 @@ export class AgentSession {
 				return false;
 			}
 
+			if (linkedSignal?.aborted) {
+				return false;
+			}
+
 			this._emit({ type: "compaction_start", reason });
-			this._autoCompactionAbortController = new AbortController();
+			autoCompactionAbortController = new AbortController();
+			this._autoCompactionAbortController = autoCompactionAbortController;
+			if (linkedSignal) {
+				const abortAutoCompaction = () => autoCompactionAbortController?.abort();
+				linkedSignal.addEventListener("abort", abortAutoCompaction, { once: true });
+				removeLinkedAbortListener = () => linkedSignal.removeEventListener("abort", abortAutoCompaction);
+				if (linkedSignal.aborted) autoCompactionAbortController.abort();
+			}
 			started = true;
 
 			let extensionCompaction: CompactionResult | undefined;
@@ -2251,7 +2274,7 @@ export class AgentSession {
 					customInstructions: undefined,
 					reason,
 					willRetry,
-					signal: this._autoCompactionAbortController.signal,
+					signal: autoCompactionAbortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
 				if (extensionResult?.cancel) {
@@ -2292,7 +2315,7 @@ export class AgentSession {
 					apiKey,
 					headers,
 					undefined,
-					this._autoCompactionAbortController.signal,
+					autoCompactionAbortController.signal,
 					this.thinkingLevel,
 					this.agent.streamFunction,
 					env,
@@ -2306,7 +2329,7 @@ export class AgentSession {
 				details = compactResult.details;
 			}
 
-			if (this._autoCompactionAbortController.signal.aborted) {
+			if (autoCompactionAbortController.signal.aborted) {
 				this._emit({
 					type: "compaction_end",
 					reason,
@@ -2386,23 +2409,31 @@ export class AgentSession {
 			// Continue once so queued messages are delivered.
 			return this.agent.hasQueuedMessages();
 		} catch (error) {
+			const aborted =
+				autoCompactionAbortController?.signal.aborted === true ||
+				linkedSignal?.aborted === true ||
+				(error instanceof Error && error.name === "AbortError");
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			if (started) {
 				this._emit({
 					type: "compaction_end",
 					reason,
 					result: undefined,
-					aborted: false,
+					aborted,
 					willRetry: false,
-					errorMessage:
-						reason === "overflow"
+					errorMessage: aborted
+						? undefined
+						: reason === "overflow"
 							? `Context overflow recovery failed: ${errorMessage}`
 							: `Auto-compaction failed: ${errorMessage}`,
 				});
 			}
 			return false;
 		} finally {
-			this._autoCompactionAbortController = undefined;
+			removeLinkedAbortListener?.();
+			if (this._autoCompactionAbortController === autoCompactionAbortController) {
+				this._autoCompactionAbortController = undefined;
+			}
 		}
 	}
 
@@ -3401,7 +3432,7 @@ export class AgentSession {
 			}
 		}
 
-		const estimate = estimateContextTokens(this.messages);
+		const estimate = estimateContextTokens(getProviderVisibleMessages(this.messages));
 		const tokens = estimate.lastUsageIndex === null ? estimateAgentContextTokens(this.agent.state) : estimate.tokens;
 		return {
 			tokens,
