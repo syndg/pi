@@ -346,6 +346,7 @@ export function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScr
 		return new TuiAltScreen(terminal, options.showHardwareCursor, options.logDirectory, {
 			openUrl: openBrowser,
 			onRightClickPaste: options.onRightClickPaste,
+			jumpToBottom: { style: (text) => theme.bg("selectedBg", theme.fg("text", text)) },
 		});
 	}
 	return new TuiMainScreen(terminal, options.showHardwareCursor, options.logDirectory);

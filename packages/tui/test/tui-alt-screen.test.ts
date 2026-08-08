@@ -72,6 +72,30 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	it("shows a clickable jump-to-bottom control while detached", async () => {
+		const terminal = new RecordingTerminal(30, 4);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { jumpToBottom: { style: (text) => text } });
+		tui.addChild(new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
+		tui.start();
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().every((line) => !line.includes("Jump to bottom")));
+
+		terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		const viewport = terminal.getViewport();
+		const row = viewport.findIndex((line) => line.includes("Jump to bottom"));
+		assert.ok(row >= 0);
+		const column = viewport[row]!.indexOf("Jump to bottom");
+
+		terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}M`);
+		terminal.sendInput(`\x1b[<0;${column + 1};${row + 1}m`);
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.isFollowingOutput, true);
+		assert.ok(terminal.getViewport().every((line) => !line.includes("Jump to bottom")));
+		tui.stop();
+	});
+
 	it("keeps an explicit dock fixed while the transcript scrolls", async () => {
 		const terminal = new VirtualTerminal(20, 6);
 		const tui = new TuiAltScreen(terminal);
