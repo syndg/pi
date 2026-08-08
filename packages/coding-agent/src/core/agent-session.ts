@@ -1916,8 +1916,11 @@ export class AgentSession {
 					!isFiniteNonNegative(candidate.estimatedTokensAfter)
 				) {
 					error = "estimatedTokensAfter must be a finite non-negative number when provided";
-				} else if (candidate.usage !== undefined && invalidUsageField(candidate.usage) !== undefined) {
-					error = "usage token and cost fields must be finite non-negative numbers";
+				} else if (
+					candidate.usage !== undefined &&
+					(!isJsonCompatible(candidate.usage) || invalidUsageField(candidate.usage) !== undefined)
+				) {
+					error = "usage must be JSON-compatible with finite non-negative token and cost fields";
 				} else if (candidate.details !== undefined && !isJsonCompatible(candidate.details)) {
 					error = "details must contain only JSON-compatible values";
 				} else {

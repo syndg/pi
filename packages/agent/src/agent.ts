@@ -491,6 +491,12 @@ export class Agent {
 			prepareNextProviderRequest: this.prepareNextProviderRequest
 				? async (context) => await this.prepareNextProviderRequest?.(context, this.signal)
 				: undefined,
+			getProviderState: () => ({
+				systemPrompt: this._state.systemPrompt,
+				tools: this._state.tools.slice(),
+				model: this._state.model,
+				thinkingLevel: this._state.thinkingLevel,
+			}),
 			convertToLlm: this.convertToLlm,
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,

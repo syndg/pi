@@ -189,6 +189,7 @@ async function runLoop(
 			// Prepare only when another provider request will start. Queued messages
 			// are already in the context.
 			let preparedProviderRequest = false;
+			const providerStateBeforeRequestPreparation = completedTurn ? config.getProviderState?.() : undefined;
 			if (completedTurn) {
 				const nextRequestSnapshot = await config.prepareNextProviderRequest?.({
 					...completedTurn,
@@ -222,6 +223,47 @@ async function runLoop(
 				const lateSteeringMessages = (await config.getSteeringMessages?.()) || [];
 				if (lateSteeringMessages.length > 0) {
 					await injectPendingMessages(lateSteeringMessages, currentContext, newMessages, emit);
+				}
+			}
+
+			// Request preparation may await while input handlers change the live provider state.
+			// Apply only fields that changed, preserving request-hook overrides for unchanged fields.
+			const providerStateAfterRequestPreparation =
+				preparedProviderRequest && !signal?.aborted ? config.getProviderState?.() : undefined;
+			if (providerStateBeforeRequestPreparation && providerStateAfterRequestPreparation) {
+				const toolsChanged =
+					providerStateBeforeRequestPreparation.tools.length !==
+						providerStateAfterRequestPreparation.tools.length ||
+					providerStateBeforeRequestPreparation.tools.some(
+						(tool, index) => tool !== providerStateAfterRequestPreparation.tools[index],
+					);
+				const systemPromptChanged =
+					providerStateBeforeRequestPreparation.systemPrompt !== providerStateAfterRequestPreparation.systemPrompt;
+				if (toolsChanged || systemPromptChanged) {
+					currentContext = {
+						...currentContext,
+						...(toolsChanged ? { tools: providerStateAfterRequestPreparation.tools.slice() } : {}),
+						...(systemPromptChanged ? { systemPrompt: providerStateAfterRequestPreparation.systemPrompt } : {}),
+					};
+				}
+				const modelChanged =
+					providerStateBeforeRequestPreparation.model !== providerStateAfterRequestPreparation.model;
+				const thinkingLevelChanged =
+					providerStateBeforeRequestPreparation.thinkingLevel !==
+					providerStateAfterRequestPreparation.thinkingLevel;
+				if (modelChanged || thinkingLevelChanged) {
+					config = {
+						...config,
+						...(modelChanged ? { model: providerStateAfterRequestPreparation.model } : {}),
+						...(thinkingLevelChanged
+							? {
+									reasoning:
+										providerStateAfterRequestPreparation.thinkingLevel === "off"
+											? undefined
+											: providerStateAfterRequestPreparation.thinkingLevel,
+								}
+							: {}),
+					};
 				}
 			}
 

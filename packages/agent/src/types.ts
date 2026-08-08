@@ -246,6 +246,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		context: PrepareNextTurnContext,
 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
 
+	/** Snapshot live provider-facing state so changes made by late steering handlers can affect the imminent request. */
+	getProviderState?: () => Pick<AgentState, "systemPrompt" | "tools" | "model" | "thinkingLevel">;
+
 	/**
 	 * Returns steering messages to inject into the conversation mid-run.
 	 *

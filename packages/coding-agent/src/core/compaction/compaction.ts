@@ -73,6 +73,10 @@ function extractFileOperations(
 // Message Extraction
 // ============================================================================
 
+function isProviderVisibleMessage(message: AgentMessage): boolean {
+	return message.role !== "bashExecution" || !message.excludeFromContext;
+}
+
 /**
  * Extract AgentMessage from an entry if it produces one.
  * Returns undefined for entries that don't contribute to LLM context.
@@ -81,7 +85,7 @@ function getMessageFromEntryForCompaction(entry: SessionEntry): AgentMessage | u
 	if (entry.type === "compaction") {
 		return undefined;
 	}
-	return sessionEntryToContextMessages(entry)[0];
+	return sessionEntryToContextMessages(entry).find(isProviderVisibleMessage);
 }
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
@@ -386,7 +390,7 @@ function isTurnStartEntry(entry: SessionEntry): boolean {
 	if (entry.type === "compaction") {
 		return false;
 	}
-	return sessionEntryToContextMessages(entry).some(isTurnStartMessage);
+	return sessionEntryToContextMessages(entry).filter(isProviderVisibleMessage).some(isTurnStartMessage);
 }
 
 /**
@@ -402,7 +406,7 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 		if (entry.type === "compaction") {
 			continue;
 		}
-		if (sessionEntryToContextMessages(entry).some(isCutPointMessage)) {
+		if (sessionEntryToContextMessages(entry).filter(isProviderVisibleMessage).some(isCutPointMessage)) {
 			cutPoints.push(i);
 		}
 	}
@@ -466,7 +470,7 @@ export function findCutPoint(
 	for (let i = endIndex - 1; i >= startIndex; i--) {
 		const entry = entries[i];
 		const messageTokens = sessionEntryToContextMessages(entry).reduce(
-			(sum, message) => sum + estimateTokens(message),
+			(sum, message) => sum + (isProviderVisibleMessage(message) ? estimateTokens(message) : 0),
 			0,
 		);
 		if (messageTokens === 0) continue;
@@ -489,7 +493,7 @@ export function findCutPoint(
 	while (cutIndex > startIndex) {
 		const prevEntry = entries[cutIndex - 1];
 		// Stop at compaction boundaries or context-visible entries.
-		if (prevEntry.type === "compaction" || sessionEntryToContextMessages(prevEntry).length > 0) {
+		if (prevEntry.type === "compaction" || sessionEntryToContextMessages(prevEntry).some(isProviderVisibleMessage)) {
 			break;
 		}
 		cutIndex--;
@@ -783,7 +787,9 @@ export function prepareCompaction(
 	}
 	const boundaryEnd = pathEntries.length;
 
-	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
+	const tokensBefore = estimateContextTokens(
+		buildSessionContext(pathEntries).messages.filter(isProviderVisibleMessage),
+	).tokens;
 
 	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
 

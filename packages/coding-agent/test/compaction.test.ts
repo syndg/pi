@@ -448,6 +448,52 @@ describe("findCutPoint", () => {
 		expect(customFitsBudget.isSplitTurn).toBe(false);
 		expect(customFitsBudget.turnStartIndex).toBe(-1);
 	});
+
+	it("ignores bash output excluded from provider context when choosing and preparing the cut", () => {
+		const entries: SessionEntry[] = [
+			createMessageEntry(createUserMessage(`old ${"o".repeat(8_000)}`)),
+			createMessageEntry({
+				role: "bashExecution",
+				command: "hidden middle",
+				output: "x".repeat(40_000),
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				excludeFromContext: true,
+				timestamp: Date.now(),
+			}),
+			createMessageEntry(createAssistantMessage(`old answer ${"a".repeat(8_000)}`)),
+			createMessageEntry(createUserMessage("recent request")),
+			createMessageEntry(createAssistantMessage("recent answer")),
+			createMessageEntry({
+				role: "bashExecution",
+				command: "hidden tail",
+				output: "y".repeat(40_000),
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				excludeFromContext: true,
+				timestamp: Date.now(),
+			}),
+		];
+		const excludedTail = entries.at(-1)!;
+
+		const cut = findCutPoint(entries, 0, entries.length, 100);
+		expect(cut.firstKeptEntryIndex).not.toBe(entries.indexOf(excludedTail));
+		const preparation = prepareCompaction(entries, {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 100,
+		});
+		expect(preparation).toBeDefined();
+		const visibleTokensBefore = estimateContextTokens(
+			buildSessionContext(entries).messages.filter(
+				(message) => message.role !== "bashExecution" || !message.excludeFromContext,
+			),
+		).tokens;
+		expect(preparation!.tokensBefore).toBe(visibleTokensBefore);
+		const summarized = [...preparation!.messagesToSummarize, ...preparation!.turnPrefixMessages];
+		expect(summarized.some((message) => message.role === "bashExecution" && message.excludeFromContext)).toBe(false);
+	});
 });
 
 describe("buildSessionContext", () => {

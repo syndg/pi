@@ -205,6 +205,7 @@ describe("AgentSession compaction characterization", () => {
 		"empty summary",
 		"invalid boundary",
 		"circular details",
+		"circular usage extras",
 		"null usage",
 		"NaN token usage",
 		"NaN cost usage",
@@ -228,6 +229,11 @@ describe("AgentSession compaction characterization", () => {
 							const details: Record<string, unknown> = {};
 							details.self = details;
 							malformed = { ...base, details };
+						}
+						if (malformation === "circular usage extras") {
+							const usage: Record<string, unknown> = { ...createUsage(10) };
+							usage.extra = usage;
+							malformed = { ...base, usage };
 						}
 						if (malformation === "null usage") malformed = { ...base, usage: null };
 						if (malformation === "NaN token usage") {
