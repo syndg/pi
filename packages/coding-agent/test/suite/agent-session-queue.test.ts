@@ -2,7 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 
 async function createWaitingHarness(
@@ -418,6 +418,119 @@ describe("AgentSession queue characterization", () => {
 		await expect(harness.session.followUp("/testcmd queued")).rejects.toThrow(
 			'Extension command "/testcmd" cannot be queued. Use prompt() or execute the command when not streaming.',
 		);
+	});
+
+	it("drains custom follow-ups queued after the final post-run check", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		let injected = false;
+		let sawLateFollowUp = false;
+		const sessionInternals = harness.session as unknown as {
+			_handlePostAgentRun: () => Promise<"continue" | "settle" | "settle-preserving-queue">;
+		};
+		const handlePostAgentRun = sessionInternals._handlePostAgentRun.bind(harness.session);
+		vi.spyOn(sessionInternals, "_handlePostAgentRun").mockImplementation(async () => {
+			const action = await handlePostAgentRun();
+			if (action === "settle" && !injected) {
+				injected = true;
+				await harness.session.sendCustomMessage(
+					{ customType: "queue-test", content: "late follow-up", display: true, details: {} },
+					{ deliverAs: "followUp", triggerTurn: true },
+				);
+			}
+			return action;
+		});
+		harness.setResponses([
+			fauxAssistantMessage("first response"),
+			(context) => {
+				sawLateFollowUp = context.messages.some(
+					(message) => message.role === "user" && getMessageText(message) === "late follow-up",
+				);
+				return fauxAssistantMessage("follow-up response");
+			},
+		]);
+
+		await harness.session.prompt("hello");
+
+		expect(sawLateFollowUp).toBe(true);
+		expect(harness.session.agent.hasQueuedMessages()).toBe(false);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+	});
+
+	it("reports Agent-owned custom messages through extension pending-message state", async () => {
+		let extensionApi: ExtensionAPI | undefined;
+		let hasPendingMessages: (() => boolean) | undefined;
+		const waiting = await createWaitingHarness({
+			extensionFactories: [
+				(pi) => {
+					extensionApi = pi;
+					pi.on("agent_start", (_event, ctx) => {
+						hasPendingMessages = () => ctx.hasPendingMessages();
+					});
+				},
+			],
+		});
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("current run complete"),
+			fauxAssistantMessage("follow-up complete"),
+		]);
+
+		await waitForToolStart;
+		extensionApi?.sendMessage(
+			{ customType: "queue-test", content: "pending custom", display: true, details: {} },
+			{ deliverAs: "followUp" },
+		);
+		expect(hasPendingMessages?.()).toBe(true);
+		releaseToolExecution();
+		await promptPromise;
+		expect(hasPendingMessages?.()).toBe(false);
+	});
+
+	it("serializes concurrent prompt preflights before admitting an agent run", async () => {
+		let markFirstInputStarted = () => {};
+		const firstInputStarted = new Promise<void>((resolve) => {
+			markFirstInputStarted = resolve;
+		});
+		let releaseFirstInput = () => {};
+		const firstInputRelease = new Promise<void>((resolve) => {
+			releaseFirstInput = resolve;
+		});
+		let inputCalls = 0;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async () => {
+						inputCalls++;
+						if (inputCalls === 1) {
+							markFirstInputStarted();
+							await firstInputRelease;
+						}
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+
+		const firstPrompt = harness.session.prompt("first prompt");
+		await firstInputStarted;
+		expect(harness.session.isIdle).toBe(false);
+		let idleResolved = false;
+		const idlePromise = harness.session.waitForIdle().then(() => {
+			idleResolved = true;
+		});
+		const secondPrompt = harness.session.prompt("second prompt", { streamingBehavior: "followUp" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(idleResolved).toBe(false);
+
+		releaseFirstInput();
+		await Promise.all([firstPrompt, secondPrompt, idlePromise]);
+
+		expect(getUserTexts(harness)).toEqual(["first prompt", "second prompt"]);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
 	});
 
 	it("delivers follow-ups queued during agent_end", async () => {

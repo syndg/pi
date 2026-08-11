@@ -335,7 +335,7 @@ export interface ExtensionContext {
 	scopedModels: readonly ScopedModel[];
 	/** Current thinking level, when provided by the session runtime. */
 	thinkingLevel?: ThinkingLevel;
-	/** Whether the agent is idle (not streaming) */
+	/** Whether no agent run or compaction is admitted or active. */
 	isIdle(): boolean;
 	/** Whether project-local trust is active for this context. */
 	isProjectTrusted(): boolean;
@@ -363,7 +363,7 @@ export interface ExtensionCommandContext extends ExtensionContext {
 	/** Get the current base system-prompt construction options. */
 	getSystemPromptOptions(): BuildSystemPromptOptions;
 
-	/** Wait for the agent to finish streaming */
+	/** Wait for admitted work, active compaction, and settlement handlers to finish. */
 	waitForIdle(): Promise<void>;
 
 	/** Start a new session, optionally with initialization. */

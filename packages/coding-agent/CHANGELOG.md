@@ -10,6 +10,10 @@
 
 - Replaced the inherited Mistral SDK transport with a native Chat Completions HTTP stream, eliminating its generated client and schema runtime overhead.
 
+### Fixed
+
+- Fixed extension messages queued during agent settlement or compaction becoming stranded until another user prompt, and suppressed stale settlement events from superseded runs.
+
 ## [0.84.1] - 2026-08-07
 
 ### New Features

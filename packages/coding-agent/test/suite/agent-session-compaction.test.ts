@@ -8,7 +8,7 @@ import {
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
-import { createHarness, getUserTexts, type Harness } from "./harness.ts";
+import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 
 type SessionWithCompactionInternals = {
 	_checkCompaction: (assistantMessage: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
@@ -164,25 +164,39 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.session.messages[0]?.role).toBe("compactionSummary");
 	});
 
-	it("allows a queued prompt to start when manual compaction ends", async () => {
+	it("combines compaction-time wakes with a prompt submitted from compaction_end", async () => {
+		let providerUserTexts: string[] = [];
 		const harness = await createHarness({
 			settings: { compaction: { keepRecentTokens: 1 } },
 			extensionFactories: [
 				(pi) => {
-					pi.on("session_before_compact", async (event) => ({
-						compaction: {
-							summary: "manual compacted",
-							firstKeptEntryId: event.preparation.firstKeptEntryId,
-							tokensBefore: event.preparation.tokensBefore,
-							details: {},
-						},
-					}));
+					pi.on("session_before_compact", async (event) => {
+						pi.sendMessage(
+							{ customType: "compaction-wake", content: "wake queued during compaction", display: true },
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+						return {
+							compaction: {
+								summary: "manual compacted",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
 				},
 			],
 		});
 		harnesses.push(harness);
 		seedCompactableSession(harness);
-		harness.setResponses([fauxAssistantMessage("queued response")]);
+		harness.setResponses([
+			(context) => {
+				providerUserTexts = context.messages
+					.filter((message) => message.role === "user")
+					.map((message) => getMessageText(message));
+				return fauxAssistantMessage("queued response");
+			},
+		]);
 
 		let queuedPrompt: Promise<void> | undefined;
 		harness.session.subscribe((event) => {
@@ -198,6 +212,8 @@ describe("AgentSession compaction characterization", () => {
 
 		expect(getUserTexts(harness)).toContain("queued after compaction");
 		expect(harness.session.getLastAssistantText()).toBe("queued response");
+		expect(providerUserTexts.slice(-2)).toEqual(["queued after compaction", "wake queued during compaction"]);
+		expect(harness.faux.state.callCount).toBe(1);
 	});
 
 	it.each([
@@ -460,6 +476,168 @@ describe("AgentSession compaction characterization", () => {
 		await expect(compactPromise).rejects.toThrow("Compaction cancelled");
 	});
 
+	it("reserves manual compaction before waiting for the active run to abort", async () => {
+		let wakeParent = () => {};
+		let sawQueuedMessage = false;
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					wakeParent = () => {
+						pi.sendMessage(
+							{ customType: "compaction-message", content: "wake during abort", display: true },
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+					};
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "manual compacted",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.setResponses([
+			(context) => {
+				sawQueuedMessage = context.messages.some(
+					(message) => message.role === "user" && getMessageText(message) === "wake during abort",
+				);
+				return fauxAssistantMessage("handled queued message");
+			},
+		]);
+		let markAbortStarted = () => {};
+		const abortStarted = new Promise<void>((resolve) => {
+			markAbortStarted = resolve;
+		});
+		let releaseAbort = () => {};
+		const abortRelease = new Promise<void>((resolve) => {
+			releaseAbort = resolve;
+		});
+		const sessionInternals = harness.session as unknown as { _waitForAgentRunSettlement(): Promise<void> };
+		vi.spyOn(sessionInternals, "_waitForAgentRunSettlement").mockImplementation(async () => {
+			markAbortStarted();
+			await abortRelease;
+		});
+
+		const compactPromise = harness.session.compact();
+		await abortStarted;
+		expect(harness.session.isCompacting).toBe(true);
+		wakeParent();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(harness.faux.state.callCount).toBe(0);
+
+		releaseAbort();
+		await compactPromise;
+		await harness.session.waitForIdle();
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(sawQueuedMessage).toBe(true);
+	});
+
+	it("cancels manual compaction while it is waiting for agent settlement", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		let markSettlementWaitStarted = () => {};
+		const settlementWaitStarted = new Promise<void>((resolve) => {
+			markSettlementWaitStarted = resolve;
+		});
+		let releaseSettlementWait = () => {};
+		const settlementWaitRelease = new Promise<void>((resolve) => {
+			releaseSettlementWait = resolve;
+		});
+		const sessionInternals = harness.session as unknown as { _waitForAgentRunSettlement(): Promise<void> };
+		vi.spyOn(sessionInternals, "_waitForAgentRunSettlement").mockImplementation(async () => {
+			markSettlementWaitStarted();
+			await settlementWaitRelease;
+		});
+
+		const compactPromise = harness.session.compact();
+		await settlementWaitStarted;
+		expect(harness.session.isCompacting).toBe(true);
+		expect(harness.session.isIdle).toBe(false);
+
+		harness.session.abortCompaction();
+		releaseSettlementWait();
+		await expect(compactPromise).rejects.toThrow("Compaction cancelled");
+		expect(harness.session.isCompacting).toBe(false);
+		expect(harness.session.isIdle).toBe(true);
+	});
+
+	it("queues waking custom messages until manual compaction finishes", async () => {
+		let markCompactionStarted = () => {};
+		const compactionStarted = new Promise<void>((resolve) => {
+			markCompactionStarted = resolve;
+		});
+		let releaseCompaction = () => {};
+		const compactionRelease = new Promise<void>((resolve) => {
+			releaseCompaction = resolve;
+		});
+		let wakeParent = () => {};
+		const idleDuringCompaction: boolean[] = [];
+		let sawQueuedMessage = false;
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					wakeParent = () => {
+						pi.sendMessage(
+							{ customType: "compaction-message", content: "wake after compaction", display: true },
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+					};
+					pi.on("session_before_compact", async (event, ctx) => {
+						idleDuringCompaction.push(ctx.isIdle());
+						markCompactionStarted();
+						await compactionRelease;
+						return {
+							compaction: {
+								summary: "manual compacted",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.setResponses([
+			(context) => {
+				sawQueuedMessage = context.messages.some(
+					(message) => message.role === "user" && getMessageText(message) === "wake after compaction",
+				);
+				return fauxAssistantMessage("handled queued message");
+			},
+		]);
+
+		const compactPromise = harness.session.compact();
+		expect(harness.session.isIdle).toBe(false);
+		let idleResolved = false;
+		const idlePromise = harness.session.waitForIdle().then(() => {
+			idleResolved = true;
+		});
+		await compactionStarted;
+		wakeParent();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(harness.faux.state.callCount).toBe(0);
+		expect(idleDuringCompaction).toEqual([false]);
+		expect(idleResolved).toBe(false);
+
+		releaseCompaction();
+		await compactPromise;
+		await idlePromise;
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(sawQueuedMessage).toBe(true);
+	});
+
 	it("resumes after threshold compaction when only agent-level queued messages exist", async () => {
 		vi.useFakeTimers();
 		const harness = await createHarness({
@@ -623,6 +801,44 @@ describe("AgentSession compaction characterization", () => {
 				"Context overflow recovery compacted once, but the retained context still exceeds the model context window; not retrying.",
 		});
 		expect(harness.session.agent.hasQueuedMessages()).toBe(true);
+	});
+
+	it("preserves messages queued during a vetoed overflow compaction without continuing", async () => {
+		let queuedMessage = false;
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 200, maxTokens: 100 }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => {
+						if (!queuedMessage) {
+							queuedMessage = true;
+							pi.sendMessage(
+								{ customType: "test", content: "queued during compaction", display: false },
+								{ deliverAs: "followUp", triggerTurn: true },
+							);
+						}
+						return {
+							compaction: {
+								summary: "x".repeat(1000),
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" })]);
+
+		await expect(harness.session.prompt("overflow request")).resolves.toBeUndefined();
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.session.agent.hasQueuedMessages()).toBe(true);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
 	});
 
 	it("does not veto an overflow retry for retained bash output excluded from provider context", async () => {

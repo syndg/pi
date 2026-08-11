@@ -89,6 +89,65 @@ describe("regression #6363: agent settled event and idle waiting", () => {
 		expect(settledIdleStates).toEqual([true]);
 	});
 
+	it("does not publish stale settlement after a handler starts a newer run", async () => {
+		let sentFollowUp = false;
+		const publicIdleStates: boolean[] = [];
+		let markOuterSettlementStarted = () => {};
+		const outerSettlementStarted = new Promise<void>((resolve) => {
+			markOuterSettlementStarted = resolve;
+		});
+		let releaseOuterSettlement = () => {};
+		const outerSettlementRelease = new Promise<void>((resolve) => {
+			releaseOuterSettlement = resolve;
+		});
+		let settlementHandlerCalls = 0;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_settled", () => {
+						if (sentFollowUp) return;
+						sentFollowUp = true;
+						pi.sendMessage(
+							{ customType: "settled-follow-up", content: "new work", display: true },
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+					});
+					pi.on("agent_settled", async () => {
+						settlementHandlerCalls++;
+						if (settlementHandlerCalls === 1) {
+							markOuterSettlementStarted();
+							await outerSettlementRelease;
+						}
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.session.subscribe((event) => {
+			if (event.type === "agent_settled") {
+				publicIdleStates.push(harness.session.isIdle);
+			}
+		});
+		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+
+		const promptPromise = harness.session.prompt("hello");
+		await outerSettlementStarted;
+		let idleResolved = false;
+		const idlePromise = harness.session.waitForIdle().then(() => {
+			idleResolved = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(idleResolved).toBe(false);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(0);
+
+		releaseOuterSettlement();
+		await Promise.all([promptPromise, idlePromise]);
+
+		expect(harness.eventsOfType("agent_end")).toHaveLength(2);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+		expect(publicIdleStates).toEqual([true]);
+	});
+
 	it("extension command waitForIdle waits for session-level settlement", async () => {
 		let releaseTool = () => {};
 		const released = new Promise<void>((resolve) => {

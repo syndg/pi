@@ -378,6 +378,8 @@ function isJsonCompatible(value: unknown, ancestors = new Set<object>()): boolea
 /** Standard thinking levels */
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
 
+type PostAgentRunAction = "continue" | "settle" | "settle-preserving-queue";
+
 // ============================================================================
 // AgentSession Class
 // ============================================================================
@@ -393,8 +395,14 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
+	private _agentRunGeneration = 0;
+	private _settlingAgentRuns = 0;
+	private _pendingPublicSettlementGeneration: number | undefined;
+	private _agentSettlementWaiters: Array<() => void> = [];
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
+	private _pendingPromptRuns = 0;
+	private _promptAdmissionTail: Promise<void> = Promise.resolve();
 
 	/** Tracks pending steering messages for UI display. Removed when delivered. */
 	private _steeringMessages: string[] = [];
@@ -407,6 +415,10 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _postRunQueueContinuationVetoed = false;
+	private _pendingCompactionWakeMessages: AgentMessage[] = [];
+	private _manualCompactionPending = false;
+	private _autoCompactionPendingCount = 0;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -677,8 +689,33 @@ export class AgentSession {
 		return this._idleWaitPromise;
 	}
 
+	private async _acquirePromptAdmission(): Promise<() => void> {
+		const previousAdmission = this._promptAdmissionTail;
+		let releaseAdmission = () => {};
+		this._promptAdmissionTail = new Promise<void>((resolve) => {
+			releaseAdmission = resolve;
+		});
+		await previousAdmission;
+		return releaseAdmission;
+	}
+
+	private async _waitForAgentRunSettlement(): Promise<void> {
+		if (!this._isAgentRunActive && this._settlingAgentRuns === 0) return;
+		await new Promise<void>((resolve) => this._agentSettlementWaiters.push(resolve));
+	}
+
+	private _resolveAgentSettlementWaiters(): void {
+		if (this._isAgentRunActive || this._settlingAgentRuns > 0) return;
+		const waiters = this._agentSettlementWaiters.splice(0);
+		for (const resolve of waiters) resolve();
+	}
+
+	private _isFullySettled(): boolean {
+		return this.isIdle && this._settlingAgentRuns === 0;
+	}
+
 	private _resolveIdleWaitIfIdle(): void {
-		if (this._isAgentRunActive || !this._resolveIdleWait) {
+		if (!this._isFullySettled() || !this._resolveIdleWait) {
 			return;
 		}
 		const resolve = this._resolveIdleWait;
@@ -687,12 +724,48 @@ export class AgentSession {
 		resolve();
 	}
 
-	private async _emitAgentSettled(): Promise<void> {
+	private _flushPendingCompactionWakeMessages(): void {
+		if (
+			this._manualCompactionPending ||
+			this._autoCompactionPendingCount > 0 ||
+			this._compactionAbortController !== undefined ||
+			this._autoCompactionAbortController !== undefined ||
+			this._pendingPromptRuns > 0 ||
+			this._pendingCompactionWakeMessages.length === 0
+		) {
+			return;
+		}
+		const messages = this._pendingCompactionWakeMessages.splice(0);
+		if (this._isAgentRunActive) {
+			for (const message of messages) {
+				this.agent.followUp(message);
+			}
+			return;
+		}
+		void this._runAgentPrompt(messages).catch((error) => {
+			this._extensionRunner.emitError({
+				extensionPath: "<runtime>",
+				event: "send_message",
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+	}
+
+	private async _emitAgentSettled(runGeneration: number): Promise<void> {
+		this._settlingAgentRuns++;
 		this._isAgentRunActive = false;
 		try {
 			await this._extensionRunner.emit({ type: "agent_settled" });
-			this._emit({ type: "agent_settled" });
+			if (runGeneration === this._agentRunGeneration) {
+				this._pendingPublicSettlementGeneration = runGeneration;
+			}
 		} finally {
+			this._settlingAgentRuns--;
+			if (this._settlingAgentRuns === 0 && this._pendingPublicSettlementGeneration === this._agentRunGeneration) {
+				this._pendingPublicSettlementGeneration = undefined;
+				this._emit({ type: "agent_settled" });
+			}
+			this._resolveAgentSettlementWaiters();
 			this._resolveIdleWaitIfIdle();
 		}
 	}
@@ -984,9 +1057,16 @@ export class AgentSession {
 		return this._isAgentRunActive;
 	}
 
-	/** Whether the session has no active agent run, retry, auto-compaction, or queued continuation. */
+	/** Whether the session has no admitted or active agent run or compaction. */
 	get isIdle(): boolean {
-		return !this._isAgentRunActive;
+		return (
+			!this._isAgentRunActive &&
+			this._pendingPromptRuns === 0 &&
+			!this._manualCompactionPending &&
+			this._autoCompactionPendingCount === 0 &&
+			this._compactionAbortController === undefined &&
+			this._autoCompactionAbortController === undefined
+		);
 	}
 
 	/** Current effective system prompt (includes any per-turn extension modifications) */
@@ -1047,9 +1127,11 @@ export class AgentSession {
 		this.agent.state.systemPrompt = this._systemPromptOverride ?? this._baseSystemPrompt;
 	}
 
-	/** Whether compaction or branch summarization is currently running */
+	/** Whether compaction or branch summarization is admitted or running */
 	get isCompacting(): boolean {
 		return (
+			this._manualCompactionPending ||
+			this._autoCompactionPendingCount > 0 ||
 			this._autoCompactionAbortController !== undefined ||
 			this._compactionAbortController !== undefined ||
 			this._branchSummaryAbortController !== undefined
@@ -1166,34 +1248,38 @@ export class AgentSession {
 	// =========================================================================
 
 	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
+		const runGeneration = ++this._agentRunGeneration;
 		this._isAgentRunActive = true;
 		try {
 			await this.agent.prompt(messages);
-			while (await this._handlePostAgentRun()) {
+			let action = await this._handlePostAgentRun();
+			while (action === "continue" || (action === "settle" && this.agent.hasQueuedMessages())) {
 				const completedTurn = this._reuseProviderRequestTurnOnContinuation
 					? this._lastProviderRequestTurn
 					: undefined;
 				this._reuseProviderRequestTurnOnContinuation = false;
 				await this.agent.continue(completedTurn);
+				action = await this._handlePostAgentRun();
 			}
 		} finally {
 			this._systemPromptOverride = undefined;
 			this._flushPendingBashMessages();
-			await this._emitAgentSettled();
+			await this._emitAgentSettled(runGeneration);
 		}
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
+	private async _handlePostAgentRun(): Promise<PostAgentRunAction> {
+		this._postRunQueueContinuationVetoed = false;
 		this._reuseProviderRequestTurnOnContinuation = false;
 		const msg = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
-			return false;
+			return "settle";
 		}
 
 		if (this._isRetryableError(msg) && (await this._prepareRetry(msg))) {
 			this._reuseProviderRequestTurnOnContinuation = true;
-			return true;
+			return "continue";
 		}
 
 		if (msg.stopReason === "error" && this._retryAttempt > 0) {
@@ -1207,12 +1293,17 @@ export class AgentSession {
 		}
 
 		if (await this._checkCompaction(msg)) {
-			return true;
+			return "continue";
+		}
+		if (this._postRunQueueContinuationVetoed) {
+			this._postRunQueueContinuationVetoed = false;
+			return "settle-preserving-queue";
 		}
 
-		// The agent loop drains both queues before emitting agent_end. Any messages
-		// here were queued by agent_end extension handlers and need a continuation.
-		return this.agent.hasQueuedMessages();
+		// The agent loop drains both queues before emitting agent_end. Messages can
+		// still arrive after this asynchronous post-run check; _runAgentPrompt performs
+		// the final queue-to-idle handoff synchronously before settling.
+		return "settle";
 	}
 
 	/**
@@ -1227,21 +1318,30 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
-		let messages: AgentMessage[] | undefined;
-
-		try {
-			// Handle extension commands first (execute immediately, even during streaming)
-			// Extension commands manage their own LLM interaction via pi.sendMessage()
-			if (expandPromptTemplates && text.startsWith("/")) {
-				const handled = await this._tryExecuteExtensionCommand(text);
-				if (handled) {
-					// Extension command executed, no prompt to send
+		// Extension commands execute immediately and manage their own admission.
+		if (expandPromptTemplates && text.startsWith("/")) {
+			try {
+				if (await this._tryExecuteExtensionCommand(text)) {
 					preflightResult?.(true);
 					return;
 				}
+			} catch (error) {
+				preflightResult?.(false);
+				throw error;
 			}
+		}
+		let messages: AgentMessage[] | undefined;
+		let runPrepared = false;
+		this._pendingPromptRuns++;
+		const releasePromptAdmission = await this._acquirePromptAdmission();
 
-			if (this._compactionAbortController !== undefined) {
+		try {
+			if (
+				this._manualCompactionPending ||
+				this._autoCompactionPendingCount > 0 ||
+				this._compactionAbortController !== undefined ||
+				this._autoCompactionAbortController !== undefined
+			) {
 				throw new Error(
 					"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
 				);
@@ -1375,17 +1475,38 @@ export class AgentSession {
 				this._systemPromptOverride = undefined;
 				this.agent.state.systemPrompt = this._baseSystemPrompt;
 			}
+			runPrepared = messages !== undefined;
 		} catch (error) {
 			preflightResult?.(false);
 			throw error;
+		} finally {
+			if (!runPrepared) {
+				this._pendingPromptRuns--;
+				releasePromptAdmission();
+				this._flushPendingCompactionWakeMessages();
+				this._resolveIdleWaitIfIdle();
+			}
 		}
 
 		if (!messages) {
 			return;
 		}
 
-		preflightResult?.(true);
-		await this._runAgentPrompt(messages);
+		let runPromise: Promise<void> | undefined;
+		try {
+			preflightResult?.(true);
+			if (this._pendingCompactionWakeMessages.length > 0) {
+				messages.push(...this._pendingCompactionWakeMessages.splice(0));
+			}
+			runPromise = this._runAgentPrompt(messages);
+		} finally {
+			this._pendingPromptRuns--;
+			releasePromptAdmission();
+			this._flushPendingCompactionWakeMessages();
+			this._resolveIdleWaitIfIdle();
+		}
+
+		await runPromise;
 	}
 
 	/**
@@ -1571,6 +1692,15 @@ export class AgentSession {
 			} else {
 				this.agent.steer(appMessage);
 			}
+		} else if (
+			options?.triggerTurn &&
+			(this._manualCompactionPending ||
+				this._autoCompactionPendingCount > 0 ||
+				this._compactionAbortController !== undefined ||
+				this._autoCompactionAbortController !== undefined ||
+				this._pendingPromptRuns > 0)
+		) {
+			this._pendingCompactionWakeMessages.push(appMessage);
 		} else if (options?.triggerTurn) {
 			await this._runAgentPrompt(appMessage);
 		} else {
@@ -1670,7 +1800,7 @@ export class AgentSession {
 	}
 
 	async waitForIdle(): Promise<void> {
-		if (this.isIdle) {
+		if (this._isFullySettled()) {
 			return;
 		}
 		await this._getIdleWaitPromise();
@@ -1958,8 +2088,31 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
-		this._compactionAbortController = new AbortController();
+		if (this._manualCompactionPending || this._compactionAbortController !== undefined) {
+			throw new Error("Compaction is already in progress");
+		}
+		this._manualCompactionPending = true;
+		const compactionAbortController = new AbortController();
+		this._compactionAbortController = compactionAbortController;
+		const releasePromptAdmission = await this._acquirePromptAdmission();
+		try {
+			if (compactionAbortController.signal.aborted) throw new Error("Compaction cancelled");
+			this.abortRetry();
+			this.agent.abort();
+			await this._waitForAgentRunSettlement();
+			if (compactionAbortController.signal.aborted) throw new Error("Compaction cancelled");
+			this._manualCompactionPending = false;
+		} catch (error) {
+			this._manualCompactionPending = false;
+			if (this._compactionAbortController === compactionAbortController) {
+				this._compactionAbortController = undefined;
+			}
+			this._flushPendingCompactionWakeMessages();
+			this._resolveIdleWaitIfIdle();
+			throw error;
+		} finally {
+			releasePromptAdmission();
+		}
 		this._emit({ type: "compaction_start", reason: "manual" });
 
 		try {
@@ -2099,6 +2252,8 @@ export class AgentSession {
 			throw error;
 		} finally {
 			this._compactionAbortController = undefined;
+			this._flushPendingCompactionWakeMessages();
+			this._resolveIdleWaitIfIdle();
 		}
 	}
 
@@ -2281,14 +2436,23 @@ export class AgentSession {
 	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings();
 		let started = false;
-		let autoCompactionAbortController: AbortController | undefined;
+		const autoCompactionAbortController = new AbortController();
 		let removeLinkedAbortListener: (() => void) | undefined;
+		this._autoCompactionPendingCount++;
+		this._autoCompactionAbortController = autoCompactionAbortController;
+		if (linkedSignal) {
+			const abortAutoCompaction = () => autoCompactionAbortController.abort();
+			linkedSignal.addEventListener("abort", abortAutoCompaction, { once: true });
+			removeLinkedAbortListener = () => linkedSignal.removeEventListener("abort", abortAutoCompaction);
+			if (linkedSignal.aborted) autoCompactionAbortController.abort();
+		}
 		try {
-			if (linkedSignal?.aborted || !model) {
+			if (autoCompactionAbortController.signal.aborted || !model) {
 				return false;
 			}
 
 			const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(model);
+			if (autoCompactionAbortController.signal.aborted) return false;
 
 			const pathEntries = this.sessionManager.getBranch();
 
@@ -2297,19 +2461,11 @@ export class AgentSession {
 				return false;
 			}
 
-			if (linkedSignal?.aborted) {
+			if (autoCompactionAbortController.signal.aborted) {
 				return false;
 			}
 
 			this._emit({ type: "compaction_start", reason });
-			autoCompactionAbortController = new AbortController();
-			this._autoCompactionAbortController = autoCompactionAbortController;
-			if (linkedSignal) {
-				const abortAutoCompaction = () => autoCompactionAbortController?.abort();
-				linkedSignal.addEventListener("abort", abortAutoCompaction, { once: true });
-				removeLinkedAbortListener = () => linkedSignal.removeEventListener("abort", abortAutoCompaction);
-				if (linkedSignal.aborted) autoCompactionAbortController.abort();
-			}
 			started = true;
 
 			let extensionCompaction: CompactionResult | undefined;
@@ -2451,6 +2607,7 @@ export class AgentSession {
 			if (retryWouldOverflow) {
 				// Keep queued messages intact for an explicit later recovery, but do not
 				// let their presence turn a vetoed overflow retry into agent.continue().
+				this._postRunQueueContinuationVetoed = true;
 				return false;
 			}
 
@@ -2479,10 +2636,13 @@ export class AgentSession {
 			}
 			return false;
 		} finally {
+			this._autoCompactionPendingCount--;
 			removeLinkedAbortListener?.();
 			if (this._autoCompactionAbortController === autoCompactionAbortController) {
 				this._autoCompactionAbortController = undefined;
 			}
+			this._flushPendingCompactionWakeMessages();
+			this._resolveIdleWaitIfIdle();
 		}
 	}
 
@@ -2688,7 +2848,10 @@ export class AgentSession {
 					}
 					void this.abort();
 				},
-				hasPendingMessages: () => this.pendingMessageCount > 0,
+				hasPendingMessages: () =>
+					this.pendingMessageCount > 0 ||
+					this.agent.hasQueuedMessages() ||
+					this._pendingCompactionWakeMessages.length > 0,
 				shutdown: () => {
 					this._extensionShutdownHandler?.();
 				},
