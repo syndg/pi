@@ -146,6 +146,18 @@ export interface AgentLoopTurnUpdate {
 
 export interface PrepareNextTurnContext extends ShouldStopAfterTurnContext {}
 
+/** Final generic provider-request candidate built by the agent loop. */
+export interface PrepareProviderRequestContext {
+	/** Generic context that will be sent if this candidate is accepted. */
+	context: Context;
+	/** Effective model for this candidate after request preparation and live-state refresh. */
+	model: Model<any>;
+	/** Agent context from which `context` was transformed and converted. */
+	sourceContext: AgentContext;
+	/** Number of replacement candidates already requested for this provider request. */
+	attempt: number;
+}
+
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
 
@@ -244,6 +256,17 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	prepareNextProviderRequest?: (
 		context: PrepareNextTurnContext,
+	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
+
+	/**
+	 * Called for every provider request after request preparation, late steering, live-state refresh,
+	 * `transformContext`, and `convertToLlm`, but before API-key resolution and provider invocation.
+	 * Return replacement agent context/model/thinking state to reject this candidate and rebuild the request.
+	 * Return undefined to accept it. A rebuild re-invokes this hook and, for requests after a completed turn,
+	 * `prepareNextProviderRequest`; callbacks must tolerate re-invocation.
+	 */
+	prepareProviderRequest?: (
+		context: PrepareProviderRequestContext,
 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
 
 	/** Snapshot live provider-facing state so changes made by late steering handlers can affect the imminent request. */

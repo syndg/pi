@@ -1233,6 +1233,176 @@ describe("agentLoop with AgentMessage", () => {
 		},
 	);
 
+	it("should checkpoint the final generic request and rebuild a rejected candidate", async () => {
+		const toolSchema = Type.Object({});
+		const initialTool: AgentTool<typeof toolSchema, Record<string, never>> = {
+			name: "continue_once",
+			label: "Continue once",
+			description: "Force another provider request",
+			parameters: toolSchema,
+			async execute() {
+				return { content: [{ type: "text", text: "continue" }], details: {} };
+			},
+		};
+		const preparedTool: AgentTool<typeof toolSchema, Record<string, never>> = {
+			...initialTool,
+			description: "Prepared tool",
+		};
+		const preparedModel = { ...createModel(), id: "prepared-model", name: "prepared-model", reasoning: true };
+		const context: AgentContext = { systemPrompt: "initial-system", messages: [], tools: [initialTool] };
+		let providerCalls = 0;
+		let prepareCalls = 0;
+		let lateSteeringDelivered = false;
+		const checkpointAttempts: number[] = [];
+		const preparedTurnMessages: AssistantMessage[] = [];
+		const events: AgentEvent[] = [];
+		let acceptedContext: Parameters<NonNullable<AgentLoopConfig["prepareProviderRequest"]>>[0]["context"] | undefined;
+		let acceptedSourceContext: AgentContext | undefined;
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			transformContext: async (messages) => [
+				...messages.filter((message) => message.role !== "user" || message.content !== "remove before provider"),
+				createUserMessage("added by transform"),
+			],
+			convertToLlm: async (messages) => [...identityConverter(messages), createUserMessage("added by conversion")],
+			getSteeringMode: () => "one-at-a-time",
+			getSteeringMessages: async () => {
+				if (prepareCalls > 0 && !lateSteeringDelivered) {
+					lateSteeringDelivered = true;
+					return [createUserMessage("late steering")];
+				}
+				return [];
+			},
+			prepareNextProviderRequest: async ({ message, context: currentContext }) => {
+				prepareCalls++;
+				preparedTurnMessages.push(message);
+				return {
+					context: {
+						...currentContext,
+						systemPrompt: "prepared-system",
+						tools: [preparedTool],
+						messages: [
+							...currentContext.messages,
+							createUserMessage(`prepared candidate ${prepareCalls}`),
+							createUserMessage("remove before provider"),
+						],
+					},
+					model: preparedModel,
+					thinkingLevel: "high",
+				};
+			},
+			prepareProviderRequest: async (request) => {
+				checkpointAttempts.push(request.attempt);
+				if (prepareCalls === 0) return undefined;
+				expect(request.model).toBe(preparedModel);
+				expect(request.context.systemPrompt).toBe("prepared-system");
+				expect(request.context.tools).toEqual([preparedTool]);
+				expect(
+					request.context.messages.some(
+						(message) => message.role === "user" && message.content === "remove before provider",
+					),
+				).toBe(false);
+				expect(
+					request.context.messages.some(
+						(message) => message.role === "user" && message.content === "added by transform",
+					),
+				).toBe(true);
+				expect(
+					request.context.messages.some(
+						(message) => message.role === "user" && message.content === "added by conversion",
+					),
+				).toBe(true);
+				expect(
+					request.sourceContext.messages.some(
+						(message) => message.role === "user" && message.content === "remove before provider",
+					),
+				).toBe(true);
+
+				if (request.attempt === 0) {
+					return {
+						context: {
+							systemPrompt: "rebuilt-system",
+							messages: [
+								createUserMessage("rebuilt history"),
+								...request.sourceContext.messages.filter(
+									(message) => message.role === "user" && message.content === "late steering",
+								),
+							],
+							tools: [initialTool],
+						},
+						model: createModel(),
+						thinkingLevel: "off",
+					};
+				}
+				acceptedContext = request.context;
+				acceptedSourceContext = request.sourceContext;
+				return undefined;
+			},
+		};
+
+		await runAgentLoop(
+			[createUserMessage("start")],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			(model, providerContext, options) => {
+				providerCalls++;
+				if (providerCalls === 2) {
+					expect(model).toBe(preparedModel);
+					expect(providerContext).toBe(acceptedContext);
+					expect(options?.reasoning).toBe("high");
+				}
+				const stream = new MockAssistantStream();
+				queueMicrotask(() => {
+					stream.push(
+						providerCalls === 1
+							? {
+									type: "done",
+									reason: "toolUse",
+									message: createAssistantMessage(
+										[{ type: "toolCall", id: "tool-1", name: initialTool.name, arguments: {} }],
+										"toolUse",
+									),
+								}
+							: {
+									type: "done",
+									reason: "stop",
+									message: createAssistantMessage([{ type: "text", text: "done" }]),
+								},
+					);
+				});
+				return stream;
+			},
+		);
+
+		expect(providerCalls).toBe(2);
+		expect(prepareCalls).toBe(2);
+		expect(preparedTurnMessages[0]).toBe(preparedTurnMessages[1]);
+		expect(checkpointAttempts).toEqual([0, 0, 1]);
+		expect(events.filter((event) => event.type === "turn_start")).toHaveLength(2);
+		expect(
+			acceptedSourceContext?.messages.some(
+				(message) => message.role === "user" && message.content === "rebuilt history",
+			),
+		).toBe(true);
+		expect(
+			acceptedContext?.messages.some(
+				(message) => message.role === "user" && message.content === "prepared candidate 1",
+			),
+		).toBe(false);
+		expect(
+			acceptedContext?.messages.some(
+				(message) => message.role === "user" && message.content === "prepared candidate 2",
+			),
+		).toBe(true);
+		expect(
+			acceptedContext?.messages.some((message) => message.role === "user" && message.content === "late steering"),
+		).toBe(true);
+	});
+
 	it("should run prepareNextTurn after terminal turn_end and before shouldStopAfterTurn", async () => {
 		const order: string[] = [];
 		let providerCalls = 0;

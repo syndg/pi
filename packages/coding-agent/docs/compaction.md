@@ -34,7 +34,9 @@ contextTokens > contextWindow - reserveTokens
 
 By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response. Set `compaction.thresholdPercent` to trigger instead at a percentage of the model context window; a finite positive value takes precedence over `reserveTokens` for threshold checks and is clamped to 1-99. Unset or invalid values retain the legacy reserve-based behavior. This setting does not change overflow recovery: explicit provider overflows and context-limited length stops still attempt compaction independently of the proactive threshold.
 
-Pi checks the proactive boundary before a new prompt, after a settled run, and immediately before every provider request that follows a completed tool turn or queued steering/follow-up message. The in-run check uses the greater of provider-reported usage plus trailing messages and a local estimate of the complete model-visible context (messages, system prompt, and active tool schemas). If compaction succeeds during a tool loop, the loop switches to the rebuilt summary context before sending the next request; the append-only session history is unchanged.
+Pi keeps the existing proactive checks before a new prompt and after a settled run. It also checks every provider request, including the first request for a new user prompt, at the final generic request boundary: after request preparation, late steering, live model/system/tool refresh, `transformContext`, and `convertToLlm`, but before API-key resolution and provider invocation. This final check estimates the exact generic `Context` against the effective request model, using the greater of provider-reported usage plus trailing messages and a local estimate of the complete model-visible context. It does not inspect provider-specific payload transformations.
+
+If this final check compacts and rebuilds history, Pi discards the candidate, restarts from rebuilt agent state, and runs request preparation and context transformation again. Therefore `prepareNextProviderRequest` hooks can be invoked more than once for one provider request and must tolerate re-invocation. Only an accepted rebuilt candidate is sent, and proactive compaction is attempted at most once for that provider request. A successful pre-prompt auto-compaction counts as that attempt, preventing duplicate compaction at the final boundary.
 
 You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
 
@@ -349,6 +351,21 @@ pi.on("session_before_compact", async (event, ctx) => {
 ```
 
 See [custom-compaction.ts](../examples/extensions/custom-compaction.ts) for a complete example using a different model.
+
+### session_compact_failed
+
+Fired when manual or automatic compaction fails or is aborted. This is useful for telemetry extensions that need to pair `session_before_compact` attempts with terminal outcomes.
+
+```typescript
+pi.on("session_compact_failed", async (event, ctx) => {
+  const { reason, errorMessage, aborted, willRetry, fromExtension } = event;
+  // reason - "manual" (/compact), "threshold", or "overflow"
+  // errorMessage - present for non-abort failures
+  // aborted - true for cancelled/aborted compactions
+  // willRetry - whether the aborted turn would have retried after compaction
+  // fromExtension - whether extension-provided compaction content was being used
+});
+```
 
 ### session_before_tree
 

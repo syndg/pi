@@ -22,6 +22,7 @@ import type {
 	BeforeToolCallContext,
 	BeforeToolCallResult,
 	PrepareNextTurnContext,
+	PrepareProviderRequestContext,
 	QueueMode,
 	ShouldStopAfterTurnContext,
 	StreamFn,
@@ -117,6 +118,10 @@ export interface AgentOptions {
 		context: PrepareNextTurnContext,
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
+	prepareProviderRequest?: (
+		context: PrepareProviderRequestContext,
+		signal?: AbortSignal,
+	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
 	sessionId?: string;
@@ -209,6 +214,10 @@ export class Agent {
 		context: PrepareNextTurnContext,
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
+	public prepareProviderRequest?: (
+		context: PrepareProviderRequestContext,
+		signal?: AbortSignal,
+	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	private activeRun?: ActiveRun;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
@@ -237,6 +246,7 @@ export class Agent {
 		this.prepareNextTurn = runtimeOptions.prepareNextTurn;
 		this.prepareNextTurnWithContext = runtimeOptions.prepareNextTurnWithContext;
 		this.prepareNextProviderRequest = runtimeOptions.prepareNextProviderRequest;
+		this.prepareProviderRequest = runtimeOptions.prepareProviderRequest;
 		this.steeringQueue = new PendingMessageQueue(runtimeOptions.steeringMode ?? "one-at-a-time");
 		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time");
 		this.sessionId = runtimeOptions.sessionId;
@@ -490,6 +500,9 @@ export class Agent {
 					: undefined,
 			prepareNextProviderRequest: this.prepareNextProviderRequest
 				? async (context) => await this.prepareNextProviderRequest?.(context, this.signal)
+				: undefined,
+			prepareProviderRequest: this.prepareProviderRequest
+				? async (context) => await this.prepareProviderRequest?.(context, this.signal)
 				: undefined,
 			getProviderState: () => ({
 				systemPrompt: this._state.systemPrompt,

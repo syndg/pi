@@ -1,4 +1,4 @@
-import { Agent } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
 	getModel,
@@ -6,6 +6,7 @@ import {
 	type ToolResultMessage,
 	type Usage,
 } from "@earendil-works/pi-ai/compat";
+import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -31,6 +32,20 @@ function createUsage(totalTokens: number): Usage {
 			cacheWrite: 0,
 			total: 0,
 		},
+	};
+}
+
+const hugeToolParameters = Type.Object({
+	payload: Type.String({ description: "x".repeat(1200) }),
+});
+
+function createHugeSchemaTool(): AgentTool<typeof hugeToolParameters, Record<string, never>> {
+	return {
+		name: "huge_schema",
+		label: "Huge schema",
+		description: "Tool with a deliberately large model-visible schema",
+		parameters: hugeToolParameters,
+		execute: async () => ({ content: [{ type: "text", text: "unused" }], details: {} }),
 	};
 }
 
@@ -90,6 +105,8 @@ async function createSession() {
 		resourceLoader: createTestResourceLoader(),
 	});
 
+	session.agent.state.systemPrompt = "";
+	session.agent.state.tools = [];
 	return { session, sessionManager };
 }
 
@@ -134,6 +151,30 @@ describe("AgentSession.getSessionStats", () => {
 			session.dispose();
 		}
 	});
+
+	it.each(["system prompt", "tool schema"] as const)(
+		"prefers the complete local estimate when %s exceeds provider usage",
+		async (overhead) => {
+			const { session, sessionManager } = await createSession();
+
+			try {
+				sessionManager.appendMessage(createUserMessage("hello", 1));
+				sessionManager.appendMessage(createAssistantMessage("hi", 200, 2));
+				syncAgentMessages(session, sessionManager);
+				if (overhead === "system prompt") {
+					session.agent.state.systemPrompt = "x".repeat(1200);
+				} else {
+					session.agent.state.tools = [createHugeSchemaTool()];
+				}
+
+				const usage = session.getContextUsage();
+				expect(usage?.tokens ?? 0).toBeGreaterThan(200);
+				expect(usage?.source).toBe("local-estimate");
+			} finally {
+				session.dispose();
+			}
+		},
+	);
 
 	it("tracks branch-summary context provenance from local estimate to fresh provider usage", async () => {
 		const { session, sessionManager } = await createSession();

@@ -1,14 +1,11 @@
-import type { Agent, AgentTool } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import type { Agent, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import { type Context, fauxAssistantMessage, fauxToolCall, type Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
 type SessionWithCompactionInternals = {
-	_compactBeforeNextProviderRequest: (
-		context: Pick<Agent["state"], "messages" | "systemPrompt" | "tools">,
-		signal?: AbortSignal,
-	) => Promise<unknown>;
+	_compactBeforeNextProviderRequest: (context: Context, model: Model<any>, signal?: AbortSignal) => Promise<unknown>;
 	_checkCompaction: (
 		assistantMessage: ReturnType<typeof fauxAssistantMessage>,
 		skipAbortedCheck?: boolean,
@@ -40,6 +37,7 @@ describe("mid-turn proactive compaction", () => {
 		let secondRequestSawLateSteering = false;
 		let secondRequestSawHookMarker = false;
 		let requestHookSawSummary = false;
+		let requestHookCalls = 0;
 		let queueLateSteering: (() => Promise<void>) | undefined;
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 16_000, maxTokens: 100 }],
@@ -54,6 +52,7 @@ describe("mid-turn proactive compaction", () => {
 			initialActiveToolNames: ["large_result"],
 			configureAgent: (agent) => {
 				agent.prepareNextProviderRequest = async ({ context }) => {
+					requestHookCalls++;
 					requestHookSawSummary = context.messages.some(
 						(message) => message.role === "compactionSummary" && message.summary === "mid-turn proactive summary",
 					);
@@ -132,6 +131,7 @@ describe("mid-turn proactive compaction", () => {
 		expect(secondRequestSawLateSteering).toBe(true);
 		expect(requestHookSawSummary).toBe(true);
 		expect(secondRequestSawHookMarker).toBe(true);
+		expect(requestHookCalls).toBe(2);
 		expect(harness.eventsOfType("compaction_end")).toContainEqual(
 			expect.objectContaining({
 				reason: "threshold",
@@ -139,6 +139,193 @@ describe("mid-turn proactive compaction", () => {
 			}),
 		);
 		expect(harness.session.messages.filter((message) => getMessageText(message) === "done")).toHaveLength(1);
+		expect(harness.faux.state.callCount).toBe(2);
+	});
+
+	it("estimates the transformed provider context after pruning", async () => {
+		const largeResultTool: AgentTool = {
+			name: "large_result",
+			label: "Large result",
+			description: "Return a large result",
+			parameters: Type.Object({}),
+			execute: async () => ({
+				content: [{ type: "text", text: "x".repeat(40_000) }],
+				details: {},
+			}),
+		};
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 16_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, thresholdPercent: 50, keepRecentTokens: 1 } },
+			tools: [largeResultTool],
+			initialActiveToolNames: [largeResultTool.name],
+			configureAgent: (agent) => {
+				agent.transformContext = async (messages) =>
+					messages.map(
+						(message): AgentMessage =>
+							message.role === "toolResult" && message.toolName === largeResultTool.name
+								? { ...message, content: [{ type: "text", text: "pruned result" }] }
+								: message,
+					);
+			},
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "unexpected pruning summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		let secondRequestSawPrunedResult = false;
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall(largeResultTool.name, {}), { stopReason: "toolUse" }),
+			(context) => {
+				secondRequestSawPrunedResult = context.messages.some((message) =>
+					getMessageText(message).includes("pruned result"),
+				);
+				return fauxAssistantMessage("done");
+			},
+		]);
+
+		await harness.session.prompt("start");
+
+		expect(secondRequestSawPrunedResult).toBe(true);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+		expect(harness.faux.state.callCount).toBe(2);
+	});
+
+	it("checks transform expansion on the first request and compacts at most once", async () => {
+		let transformCalls = 0;
+		let providerSawSummary = false;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 16_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, thresholdPercent: 50, keepRecentTokens: 100 } },
+			configureAgent: (agent) => {
+				agent.transformContext = async (messages) => {
+					transformCalls++;
+					return [...messages, { role: "user", content: "expanded ".repeat(5_000), timestamp: Date.now() }];
+				};
+			},
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "first-request final-boundary summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const oldUser = {
+			role: "user" as const,
+			content: [{ type: "text" as const, text: `old request ${"u".repeat(2_000)}` }],
+			timestamp: Date.now() - 2,
+		};
+		const oldAssistant = fauxAssistantMessage(`old answer ${"a".repeat(2_000)}`, { timestamp: Date.now() - 1 });
+		harness.sessionManager.appendMessage(oldUser);
+		harness.sessionManager.appendMessage(oldAssistant);
+		harness.session.state.messages.push(oldUser, oldAssistant);
+		harness.setResponses([
+			(context) => {
+				providerSawSummary = context.messages.some((message) =>
+					getMessageText(message).includes("first-request final-boundary summary"),
+				);
+				return fauxAssistantMessage("done");
+			},
+		]);
+
+		await harness.session.prompt("new request");
+
+		expect(providerSawSummary).toBe(true);
+		expect(transformCalls).toBe(2);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(1);
+		expect(harness.faux.state.callCount).toBe(1);
+	});
+
+	it("uses the prepared model, system prompt, and tools for the final estimate", async () => {
+		const continueTool: AgentTool = {
+			name: "continue_once",
+			label: "Continue once",
+			description: "Force another provider request",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "continue" }], details: {} }),
+		};
+		const preparedTool: AgentTool = { ...continueTool, description: "schema ".repeat(1_000) };
+		let preparedModel: Agent["state"]["model"] | undefined;
+		let requestHookCalls = 0;
+		const preparedSystemPrompt = "system ".repeat(1_000);
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 100_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, thresholdPercent: 50, keepRecentTokens: 100 } },
+			tools: [continueTool],
+			initialActiveToolNames: [continueTool.name],
+			configureAgent: (agent) => {
+				preparedModel = {
+					...agent.state.model,
+					id: "faux-prepared",
+					name: "Faux prepared",
+					contextWindow: 2_000,
+				};
+				agent.prepareNextProviderRequest = async ({ context }) => {
+					requestHookCalls++;
+					return {
+						context: { ...context, systemPrompt: preparedSystemPrompt, tools: [preparedTool] },
+						model: preparedModel,
+					};
+				};
+			},
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "prepared-state summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const oldUser = {
+			role: "user" as const,
+			content: [{ type: "text" as const, text: `old request ${"u".repeat(2_000)}` }],
+			timestamp: Date.now() - 2,
+		};
+		const oldAssistant = fauxAssistantMessage(`old answer ${"a".repeat(2_000)}`, { timestamp: Date.now() - 1 });
+		harness.sessionManager.appendMessage(oldUser);
+		harness.sessionManager.appendMessage(oldAssistant);
+		harness.session.state.messages.push(oldUser, oldAssistant);
+		let secondRequestModel = "";
+		let secondRequestSystemPrompt = "";
+		let secondRequestToolDescription = "";
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall(continueTool.name, {}), { stopReason: "toolUse" }),
+			(context, _options, _state, model) => {
+				secondRequestModel = model.id;
+				secondRequestSystemPrompt = context.systemPrompt ?? "";
+				secondRequestToolDescription = context.tools?.[0]?.description ?? "";
+				return fauxAssistantMessage("done");
+			},
+		]);
+
+		await harness.session.prompt("start");
+
+		expect(requestHookCalls).toBe(2);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(1);
+		expect(secondRequestModel).toBe(preparedModel?.id);
+		expect(secondRequestSystemPrompt).toBe(preparedSystemPrompt);
+		expect(secondRequestToolDescription).toBe(preparedTool.description);
 		expect(harness.faux.state.callCount).toBe(2);
 	});
 
@@ -183,7 +370,14 @@ describe("mid-turn proactive compaction", () => {
 		);
 		const sessionInternals = harness.session as unknown as SessionWithCompactionInternals;
 		const runAutoCompaction = vi.spyOn(sessionInternals, "_runAutoCompaction").mockResolvedValue(false);
-		await sessionInternals._compactBeforeNextProviderRequest(harness.session.state);
+		await sessionInternals._compactBeforeNextProviderRequest(
+			{
+				systemPrompt: harness.session.state.systemPrompt,
+				messages: await harness.session.agent.convertToLlm(harness.session.state.messages),
+				tools: harness.session.state.tools,
+			},
+			harness.getModel(),
+		);
 		expect(runAutoCompaction).not.toHaveBeenCalled();
 
 		harness.setResponses([

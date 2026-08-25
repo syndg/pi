@@ -179,96 +179,145 @@ async function runLoop(
 				firstTurn = false;
 			}
 
-			const steeringAlreadyInjected = pendingMessagesAreSteering && pendingMessages.length > 0;
+			let steeringAlreadyInjected = pendingMessagesAreSteering && pendingMessages.length > 0;
 			if (pendingMessages.length > 0) {
 				await injectPendingMessages(pendingMessages, currentContext, newMessages, emit);
 				pendingMessages = [];
 				pendingMessagesAreSteering = false;
 			}
 
-			// Prepare only when another provider request will start. Queued messages
-			// are already in the context.
-			let preparedProviderRequest = false;
-			const providerStateBeforeRequestPreparation = completedTurn ? config.getProviderState?.() : undefined;
-			if (completedTurn) {
-				const nextRequestSnapshot = await config.prepareNextProviderRequest?.({
-					...completedTurn,
-					context: currentContext,
-					newMessages,
+			let providerContext: Context;
+			let requestAttempt = 0;
+			while (true) {
+				// Prepare only when another provider request will start. Queued messages
+				// are already in the context. Keep the completed turn until a candidate is accepted
+				// so rebuilding the candidate re-invokes the composed request hook.
+				let preparedProviderRequest = false;
+				const providerStateBeforeRequestPreparation = completedTurn ? config.getProviderState?.() : undefined;
+				if (completedTurn) {
+					const nextRequestSnapshot = await config.prepareNextProviderRequest?.({
+						...completedTurn,
+						context: currentContext,
+						newMessages,
+					});
+					if (nextRequestSnapshot) {
+						currentContext = nextRequestSnapshot.context ?? currentContext;
+						config = {
+							...config,
+							model: nextRequestSnapshot.model ?? config.model,
+							reasoning:
+								nextRequestSnapshot.thinkingLevel === undefined
+									? config.reasoning
+									: nextRequestSnapshot.thinkingLevel === "off"
+										? undefined
+										: nextRequestSnapshot.thinkingLevel,
+						};
+					}
+					preparedProviderRequest = true;
+				}
+
+				// Steering can arrive while request preparation (for example, compaction) is awaiting.
+				// Re-poll without violating one-at-a-time queue semantics. A rebuilt first request
+				// also polls here so steering queued during its final checkpoint is not lost.
+				if (
+					(preparedProviderRequest || requestAttempt > 0) &&
+					!signal?.aborted &&
+					(!steeringAlreadyInjected || config.getSteeringMode?.() === "all")
+				) {
+					const lateSteeringMessages = (await config.getSteeringMessages?.()) || [];
+					if (lateSteeringMessages.length > 0) {
+						await injectPendingMessages(lateSteeringMessages, currentContext, newMessages, emit);
+						steeringAlreadyInjected = true;
+					}
+				}
+
+				// Request preparation may await while input handlers change the live provider state.
+				// Apply only fields that changed, preserving request-hook overrides for unchanged fields.
+				const providerStateAfterRequestPreparation =
+					preparedProviderRequest && !signal?.aborted ? config.getProviderState?.() : undefined;
+				if (providerStateBeforeRequestPreparation && providerStateAfterRequestPreparation) {
+					const toolsChanged =
+						providerStateBeforeRequestPreparation.tools.length !==
+							providerStateAfterRequestPreparation.tools.length ||
+						providerStateBeforeRequestPreparation.tools.some(
+							(tool, index) => tool !== providerStateAfterRequestPreparation.tools[index],
+						);
+					const systemPromptChanged =
+						providerStateBeforeRequestPreparation.systemPrompt !==
+						providerStateAfterRequestPreparation.systemPrompt;
+					if (toolsChanged || systemPromptChanged) {
+						currentContext = {
+							...currentContext,
+							...(toolsChanged ? { tools: providerStateAfterRequestPreparation.tools.slice() } : {}),
+							...(systemPromptChanged
+								? { systemPrompt: providerStateAfterRequestPreparation.systemPrompt }
+								: {}),
+						};
+					}
+					const modelChanged =
+						providerStateBeforeRequestPreparation.model !== providerStateAfterRequestPreparation.model;
+					const thinkingLevelChanged =
+						providerStateBeforeRequestPreparation.thinkingLevel !==
+						providerStateAfterRequestPreparation.thinkingLevel;
+					if (modelChanged || thinkingLevelChanged) {
+						config = {
+							...config,
+							...(modelChanged ? { model: providerStateAfterRequestPreparation.model } : {}),
+							...(thinkingLevelChanged
+								? {
+										reasoning:
+											providerStateAfterRequestPreparation.thinkingLevel === "off"
+												? undefined
+												: providerStateAfterRequestPreparation.thinkingLevel,
+									}
+								: {}),
+						};
+					}
+				}
+
+				let messages = currentContext.messages;
+				if (config.transformContext) {
+					messages = await config.transformContext(messages, signal);
+				}
+				providerContext = {
+					systemPrompt: currentContext.systemPrompt,
+					messages: await config.convertToLlm(messages),
+					tools: currentContext.tools,
+				};
+
+				const replacement = await config.prepareProviderRequest?.({
+					context: providerContext,
+					model: config.model,
+					sourceContext: currentContext,
+					attempt: requestAttempt,
 				});
-				completedTurn = undefined;
-				if (nextRequestSnapshot) {
-					currentContext = nextRequestSnapshot.context ?? currentContext;
-					config = {
-						...config,
-						model: nextRequestSnapshot.model ?? config.model,
-						reasoning:
-							nextRequestSnapshot.thinkingLevel === undefined
-								? config.reasoning
-								: nextRequestSnapshot.thinkingLevel === "off"
-									? undefined
-									: nextRequestSnapshot.thinkingLevel,
-					};
+				if (!replacement) {
+					completedTurn = undefined;
+					break;
 				}
-				preparedProviderRequest = true;
+				currentContext = replacement.context ?? currentContext;
+				config = {
+					...config,
+					model: replacement.model ?? config.model,
+					reasoning:
+						replacement.thinkingLevel === undefined
+							? config.reasoning
+							: replacement.thinkingLevel === "off"
+								? undefined
+								: replacement.thinkingLevel,
+				};
+				requestAttempt++;
 			}
 
-			// Steering can arrive while request preparation (for example, compaction) is awaiting.
-			// Re-poll without violating one-at-a-time queue semantics.
-			if (
-				preparedProviderRequest &&
-				!signal?.aborted &&
-				(!steeringAlreadyInjected || config.getSteeringMode?.() === "all")
-			) {
-				const lateSteeringMessages = (await config.getSteeringMessages?.()) || [];
-				if (lateSteeringMessages.length > 0) {
-					await injectPendingMessages(lateSteeringMessages, currentContext, newMessages, emit);
-				}
-			}
-
-			// Request preparation may await while input handlers change the live provider state.
-			// Apply only fields that changed, preserving request-hook overrides for unchanged fields.
-			const providerStateAfterRequestPreparation =
-				preparedProviderRequest && !signal?.aborted ? config.getProviderState?.() : undefined;
-			if (providerStateBeforeRequestPreparation && providerStateAfterRequestPreparation) {
-				const toolsChanged =
-					providerStateBeforeRequestPreparation.tools.length !==
-						providerStateAfterRequestPreparation.tools.length ||
-					providerStateBeforeRequestPreparation.tools.some(
-						(tool, index) => tool !== providerStateAfterRequestPreparation.tools[index],
-					);
-				const systemPromptChanged =
-					providerStateBeforeRequestPreparation.systemPrompt !== providerStateAfterRequestPreparation.systemPrompt;
-				if (toolsChanged || systemPromptChanged) {
-					currentContext = {
-						...currentContext,
-						...(toolsChanged ? { tools: providerStateAfterRequestPreparation.tools.slice() } : {}),
-						...(systemPromptChanged ? { systemPrompt: providerStateAfterRequestPreparation.systemPrompt } : {}),
-					};
-				}
-				const modelChanged =
-					providerStateBeforeRequestPreparation.model !== providerStateAfterRequestPreparation.model;
-				const thinkingLevelChanged =
-					providerStateBeforeRequestPreparation.thinkingLevel !==
-					providerStateAfterRequestPreparation.thinkingLevel;
-				if (modelChanged || thinkingLevelChanged) {
-					config = {
-						...config,
-						...(modelChanged ? { model: providerStateAfterRequestPreparation.model } : {}),
-						...(thinkingLevelChanged
-							? {
-									reasoning:
-										providerStateAfterRequestPreparation.thinkingLevel === "off"
-											? undefined
-											: providerStateAfterRequestPreparation.thinkingLevel,
-								}
-							: {}),
-					};
-				}
-			}
-
-			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			// Stream only the accepted candidate. API-key resolution happens inside this call.
+			const message = await streamAssistantResponse(
+				currentContext,
+				providerContext,
+				config,
+				signal,
+				emit,
+				streamFunction,
+			);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -369,38 +418,20 @@ async function injectPendingMessages(
 	}
 }
 
-/**
- * Stream an assistant response from the LLM.
- * This is where AgentMessage[] gets transformed to Message[] for the LLM.
- */
+/** Stream an assistant response using an accepted generic provider context. */
 async function streamAssistantResponse(
 	context: AgentContext,
+	providerContext: Context,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise<AssistantMessage> {
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	let messages = context.messages;
-	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
-	}
-
-	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
-
-	// Build LLM context
-	const llmContext: Context = {
-		systemPrompt: context.systemPrompt,
-		messages: llmMessages,
-		tools: context.tools,
-	};
-
 	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
-	const response = await streamFunction(config.model, llmContext, {
+	const response = await streamFunction(config.model, providerContext, {
 		...config,
 		apiKey: resolvedApiKey,
 		signal,
